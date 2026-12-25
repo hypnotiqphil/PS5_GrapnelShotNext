@@ -14,6 +14,8 @@ What you need
 - Your own copy of the game with its update v131072, as one .nup file.
 - A PS5 with a jailbreak, kstuff and ShadowMountPlus (1.7beta3 or later; 1.7beta4 for a game on the extension disk), with 36 GB of free
   storage. It was made on a standard PS5. Nobody has tried a PS5 Pro yet.
+- On system 14.00 or later: ShadowMountPlus 1.7beta13a or later, a kstuff made for your version, and an FTP server you start on the PS5
+  yourself (port 2121). The game is not proven there yet.
 
 
 What to do

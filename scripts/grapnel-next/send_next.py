@@ -66,6 +66,8 @@ PREPARED = "next-shaders.json"   # (the package's build: which preparation the s
 SENT_BY = "next-sent.txt"
 GROWS = ("hookshot_programs.bin", "hookshot_programs.idx", "hookshot_pipelines.bin", CONSOLE_CACHE + "/")   # (what the console adds to as it plays)
 BLOCK = 1 << 20
+PROGRAMS = (".bin", ".prx", ".sprx", ".elf")   # (what of the title the PS5 loads as a program: let_run)
+HELPER_WAIT = 20.0   # (seconds the FTP server sent to the console has to answer)
 PATIENCE = 180.0   # (seconds without a word in an upload: a disk that has gigabytes to write stands still at times, an extension disk above all)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -204,13 +206,19 @@ def start_ftp(host, port, kit, log):
     with socket.create_connection((host, ELFLDR_PORT), timeout=10) as s:
         s.sendall(data)
         s.shutdown(socket.SHUT_WR)
-    end = time.time() + 20
+    end = time.time() + HELPER_WAIT
     while time.time() < end:
         if probe(host, port, 1.5)["ftp"]:
             log("console: ftpsrv answers on port %d" % port)
             return
-        time.sleep(1)
-    raise SendError("the ftpsrv sent does not answer on port %d" % port)
+        time.sleep(min(1.0, HELPER_WAIT))
+    raise NoServer("The PS5 answers, but the FTP server this program brings did not start on it. On system 14.00 or later it cannot: start an FTP "
+                   "server on the PS5 yourself (port %d), then try again." % port)
+
+
+class NoServer(SendError):
+    """The console takes our FTP server and nothing answers: the kit's ftpsrv is built with a payload SDK (0.42) that knows the systems up to
+    13.60, and its start code leaves before main on any other"""
 
 
 class Console:
@@ -259,6 +267,25 @@ class Console:
             out[name] = (f.get("type", "file").lower(), int(f.get("size", "0") or 0))
         self.ftp.retrlines("MLSD", line)
         return out
+
+    def modes(self, p):
+        """The permissions of a folder's files as LIST shows them (-rwxr-xr-x), by name; nothing from a server whose list has none"""
+        out = {}
+
+        def line(text):
+            f = text.split(None, 8)
+            if len(f) == 9 and len(f[0]) >= 10 and f[0][0] == "-" and not f[0][1:10].strip("rwxsStT-"):
+                out[f[8]] = f[0][:10]
+        if self.isdir(p):
+            try:
+                self.ftp.retrlines("LIST", line)
+            except (ftplib.error_perm, ftplib.error_temp):
+                pass
+        return out
+
+    def chmod(self, p, mode):
+        check_path(p, True)
+        self.ftp.voidcmd("SITE CHMOD %o %s" % (mode, self.path(p)))
 
     def tree(self, p):
         out = {}
@@ -346,6 +373,11 @@ class Console:
             c[0] = zlib.crc32(block, c[0])
         self.ftp.retrbinary("RETR " + self.path(p), take, blocksize=BLOCK)
         return c[0]
+
+
+def mode_of(text):
+    """The permissions of LIST's -rwxr-xr-x as a number (S and T: a special bit on a file that may not run)"""
+    return sum(1 << (8 - i) for i, c in enumerate(text[1:10]) if c not in "-ST")
 
 
 def in_words(e):
@@ -544,6 +576,39 @@ def backup_saves(console, state, saves, log):
     log("saves: %d files copied to %s" % (n, dest))
 
 
+def let_run(console, title, files, log):
+    """The title's programs get the permission to run where they lack it. ftpsrv stores a file with it, other servers as 0644, and the PS5 then
+    starts neither eboot.bin nor its libc.prx ("Please wait...", and back to the home screen; a ShadowMountPlus since 1.7beta13a sets it too).
+    Every send looks at all of them: a title sent before has it wrong until somebody does. The answer: those that may not run all the same"""
+    folders, done, left, why = {}, [], [], ""
+    for rel in sorted(files):
+        if rel.endswith(PROGRAMS):
+            top, _, name = rel.rpartition("/")
+            folders.setdefault(top, []).append(name)
+
+    def runs(mode):
+        return mode is not None and mode_of(mode) & 0o111 == 0o111
+    for top, names in sorted(folders.items()):
+        folder = title + "/" + top if top else title
+        modes = console.modes(folder)
+        need, refused = [n for n in names if not runs(modes.get(n))], set()
+        for n in need:
+            try:
+                console.chmod(folder + "/" + n, (mode_of(modes[n]) if n in modes else 0o644) | 0o111)
+            except (ftplib.error_perm, ftplib.error_reply, ftplib.error_temp) as e:
+                refused.add(n)
+                why = str(e)
+        if need:
+            modes = console.modes(folder)
+        for n in need:   # (as the server lists it now; one that lists no permissions: by its answer)
+            (done if (runs(modes[n]) if n in modes else n not in refused) else left).append(top + "/" + n if top else n)
+    if done:
+        log("the title: may run now: " + " ".join(done))
+    if left:
+        log("the title: may not run, as the PS5's FTP server has it: %s (%s)" % (" ".join(left), why or "the permission did not stay"))
+    return left
+
+
 def send(console, build, state, host, p, log, resend=()):
     journal = Journal(state, host)
     title_local, data_local = os.path.join(build, TITLE_ID), os.path.join(build, "data")
@@ -619,6 +684,7 @@ def send(console, build, state, host, p, log, resend=()):
             journal.mark(remote, size, crc)
     if todo and not Progress.hook:
         sys.stdout.write("\n")
+    p["may_not_run"] = let_run(console, p["title"], title_files, log)   # (at once: ShadowMountPlus takes the title when eboot.bin is there)
     # (the title's files and folders the build no longer has; a driver's cache the console made itself is kept when the build
     # has none of its own)
     own_cache = any(r.split("/", 1)[0] == CONSOLE_CACHE for r in title_files)

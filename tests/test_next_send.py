@@ -9,12 +9,15 @@ on a folder of this PC. The fake console has another title, Grapnel Shot and its
   - an interrupted send goes on, and what arrived is not sent again; after a send from another PC, all is sent again;
   - the settings: a value the player changed and a line of their own stay, the rest follows the package;
   - a console whose disk stands still for a while is waited for;
+  - the title's programs may run afterwards, whatever the console's FTP server makes of the files it stores;
+  - an FTP server of ours that does not start there is told apart from a console that does not answer;
   - a name outside Next's folders is refused.
 
     python3 tests/test_next_send.py
 """
 import json
 import os
+import socket
 import sys
 import tempfile
 import unittest
@@ -79,7 +82,7 @@ class Send(unittest.TestCase):
     def go(self, place=sn.INTERNAL, cut=None):
         c = sn.Console("127.0.0.1", self.port, root=self.jail)
         try:
-            p = sn.plan(c, self.out, place, self.nup, None, settings=self.settings, sent=sn.last_settings(self.state, "ps5"))
+            p = self.p = sn.plan(c, self.out, place, self.nup, None, settings=self.settings, sent=sn.last_settings(self.state, "ps5"))
             sn.backup_saves(c, self.state, p["saves"], self.said.append)
             self.server.log.clear()
             self.server.cut_after = cut
@@ -169,6 +172,63 @@ class Send(unittest.TestCase):
             sn.PATIENCE, self.server.slow_disk = patience, 0
         self.assertIn("stopped answering", sn.in_words(e.exception))
         self.assertEqual(sn.in_words(sn.SendError("no room")), "no room")
+
+    def modes(self):
+        """The title's files as the console has them, by name"""
+        top = os.path.join(self.jail, "data", "homebrew", "GRPN00002")
+        return {os.path.basename(p): oct(m) for p, m in self.server.modes.items() if p.startswith(top + os.sep)}
+
+    def test_programs_may_run(self):
+        """A server that stores files as 0644: the PS5 does not start such a title. The programs get the permission, nothing else changes"""
+        write(b"elf", self.out, "GRPN00002", "hookshot-broker.elf")
+        self.server.new_mode = 0o644
+        self.go()
+        want = {"eboot.bin": "0o755", "libc.prx": "0o755", "hookshot-broker.elf": "0o755", "param.json": "0o644"}
+        self.assertEqual(self.modes(), want)
+        self.assertEqual({oct(m) for p, m in self.server.modes.items() if "GRPN00002" not in p}, {"0o644"})
+        self.assertEqual(self.p["may_not_run"], [])
+        # a title sent before, the programs without it (group and others may write: that stays): set although no file is sent
+        for n in ("eboot.bin", "sce_module/libc.prx"):
+            self.server.modes[os.path.join(self.jail, "data", "homebrew", "GRPN00002", *n.split("/"))] = 0o666
+        self.assertEqual(self.go(), [])
+        self.assertEqual(self.modes(), dict(want, **{"eboot.bin": "0o777", "libc.prx": "0o777"}))
+        # all as it should be: the console is asked for nothing
+        self.assertEqual(self.go(), [])
+        self.assertEqual([line for line in self.server.log if line.startswith("SITE")], [])
+
+    def test_a_server_that_sets_no_permissions(self):
+        """No such command, or a list that shows none: the send is as good as before, and what may not run is told"""
+        self.server.new_mode, self.server.chmod = 0o644, False
+        self.go()
+        self.assertEqual(sorted(self.p["may_not_run"]), ["eboot.bin", "sce_module/libc.prx"])
+        self.assertTrue(any("may not run" in s for s in self.said), self.said)
+        self.server.chmod, self.server.lists = True, False
+        self.go()
+        self.assertEqual((self.p["may_not_run"], self.modes()["eboot.bin"], self.modes()["libc.prx"]), ([], "0o755", "0o755"))
+        self.server.new_mode = 0o755
+
+    def test_our_server_does_not_start(self):
+        """The console takes our FTP server and nothing answers (system 14.00 and later): not the words for a console that is off"""
+        kit, loader = os.path.join(self.top, "kit"), socket.socket()
+        write(b"\x7fELF", kit, "ftpsrv", "ftpsrv-ps5.elf")
+        loader.bind(("127.0.0.1", 0))
+        loader.listen(8)
+        closed = socket.socket()
+        closed.bind(("127.0.0.1", 0))
+        port, usual = closed.getsockname()[1], (sn.ELFLDR_PORT, sn.HELPER_WAIT)
+        closed.close()
+        sn.ELFLDR_PORT, sn.HELPER_WAIT = loader.getsockname()[1], 0.5
+        try:
+            with self.assertRaises(sn.NoServer) as e:
+                sn.start_ftp("127.0.0.1", port, kit, self.said.append)
+            self.assertIn("14.00", str(e.exception))
+            loader.close()
+            with self.assertRaises(sn.SendError) as e:
+                sn.start_ftp("127.0.0.1", port, kit, self.said.append)
+            self.assertNotIsInstance(e.exception, sn.NoServer)
+        finally:
+            sn.ELFLDR_PORT, sn.HELPER_WAIT = usual
+            loader.close()
 
     def test_two_pcs(self):
         """Another PC's send in between: a file of the same size need not be this PC's any more"""

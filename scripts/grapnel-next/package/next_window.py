@@ -122,6 +122,7 @@ class Window:
         self.stopping = threading.Event()
         self.answer = queue.Queue()
         self.console = None          # (address, what answered: on_console)
+        self.may_not_run = []        # (the title's programs the last send could not give the permission to run: page_play)
         self.done = set()
         self.updating = False   # (the build under way brings one of another version to this one)
         self.page = 0
@@ -532,10 +533,10 @@ class Window:
                     c.close()
                 self.events.put(("console", ip, found, said))
             except (OSError, EOFError, send_next.ftplib.Error, send_next.SendError) as e:
-                self.events.put(("console", ip, None, said + [str(e)]))
+                self.events.put(("console", ip, None, said + [str(e)], str(e) if isinstance(e, send_next.NoServer) else ""))
         threading.Thread(target=work, daemon=True).start()
 
-    def on_console(self, ip, found, said=()):
+    def on_console(self, ip, found, said=(), why=""):
         for line in said:
             self.add_log(line)
         self.console = (ip, found)
@@ -545,8 +546,8 @@ class Window:
         for w in self.places.winfo_children():
             w.destroy()
         if not found:
-            self.said.config(text="✗  The PS5 did not answer at %s. Is it on, is the jailbreak started, and is the address right? It needs an FTP server "
-                             "(port 2121) or an ELF loader (port 9021), which every jailbreak has." % ip, fg=RED)
+            self.said.config(text="✗  " + (why or "The PS5 did not answer at %s. Is it on, is the jailbreak started, and is the address right? It needs an "
+                                           "FTP server (port 2121) or an ELF loader (port 9021), which every jailbreak has." % ip), fg=RED)
             return self.buttons()
         text = "✓  Your PS5 answers."
         if found["title"]:
@@ -606,7 +607,7 @@ class Window:
                     sent = send_next.send(c, made, state, ip, p, log)
                     put(("stage", "Checking what arrived…"))
                     bad, _ = send_next.verify(c, made, p, sent)
-                    put(("sent", None if not bad else "Some files did not arrive whole:\n" + "\n".join(bad[:6])))
+                    put(("sent", None if not bad else "Some files did not arrive whole:\n" + "\n".join(bad[:6]), p["may_not_run"]))
                 finally:
                     c.close()
             except (OSError, EOFError, send_next.ftplib.Error, send_next.SendError) as e:
@@ -624,7 +625,7 @@ class Window:
         self.stage.config(text="Sending " + what)
         self.left.config(text="%.1f of %.1f GB, %.0f MB a second, %s left" % (done / 1e9, total / 1e9, rate / 1e6, in_minutes(left)))
 
-    def on_sent(self, error):
+    def on_sent(self, error, may_not_run=()):
         self.busy = None
         keep_awake(False)
         self.connect_button.config(state="normal")
@@ -639,6 +640,7 @@ class Window:
             self.buttons()
         else:
             self.add_log("send: done, everything arrived whole")
+            self.may_not_run = may_not_run
             self.done.update((0, 1, 2))
             self.show(3)
         self.root.bell()
@@ -654,6 +656,9 @@ class Window:
                 "resolution of 75 % is faster again.")):
             self.text(self.body, "%d.  %s" % (n + 1, text), pady=(int(8 * self.k), 0))
         self.text(self.body, "If something is wrong", "bold", pady=(int(18 * self.k), int(4 * self.k)))
+        if self.may_not_run:
+            self.text(self.body, "Does the PS5 stay at \"Please wait...\" and go back to its home screen? Its FTP server did not let this program give the game "
+                      "the permission to run. ShadowMountPlus 1.7beta13a or later gives it: use that one.", pady=(0, int(8 * self.k)))
         self.text(self.body, "This fetches the game's logs from the PS5 into one zip file, to attach to a report. No saves and nothing of the game are in it.")
         row = ttk.Frame(self.body)
         row.pack(anchor="w", pady=(int(6 * self.k), 0))
