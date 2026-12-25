@@ -101,6 +101,7 @@
 #include "load_peak.h"   // (ps5)
 #include "tex_peaks.h"   // (ps5)
 #include "tex_storage.h"   // (ps5)
+#include "speed_trial.h"   // (ps5: RX_VK_TRIAL)
 #include "vk_gputrail.h"   // (ps5: the GPU trail, RX_VK_GPU_TRAIL)
 #ifdef __PROSPERO__
 // (ps5) the guest window's answer for storage nothing wrote (host/posix/ps5_window.c, ps5.h): the back end is linked into
@@ -5405,16 +5406,74 @@ void barrier_stats(int64_t* made, int64_t* left_out) {
     *made = st_barriers_made.load(std::memory_order_relaxed), *left_out = st_barriers_left_out.load(std::memory_order_relaxed);
 }
 
+/// (ps5, barrier_lean.h) RX_VK_BARRIER_LEAN for the recording that begins: 2 on the console, whose driver those rules are; 0 elsewhere, where
+/// another driver may want what a barrier says (a value set is taken as it is: the PS5's driver on a PC, a test)
+static void barrier_lean_begin_recording() {
+    static const int env = [] {
+#if defined(__PROSPERO__)
+        const int here = dev.driver_id == VK_DRIVER_ID_MESA_RADV ? 2 : 0;
+#else
+        const int here = 0;
+#endif
+        const char* e = getenv("RX_VK_BARRIER_LEAN");
+        const int m = std::clamp(e && *e ? atoi(e) : here, 0, barrier_lean::kMost);
+        const char* ab = getenv("HOS_AB");   // (flipped within the run: the notes are taken on both sides)
+        barrier_lean::able.store(m || (ab && !strncmp(ab, "RX_VK_BARRIER_LEAN=", 19)), std::memory_order_relaxed);
+        if (m || here)
+            logf("vk: barriers between the GPU's passes %s (RX_VK_BARRIER_LEAN=%d)",
+                 m >= 2 ? "leave its L2 cache alone, and its colour and depth caches where nothing was drawn"
+                 : m    ? "leave its L2 cache alone"
+                        : "write its L2 cache back and drop it, each one", m);
+        return m;
+    }();
+    int v = host && host->ab_value ? host->ab_value("RX_VK_BARRIER_LEAN", env) : env;
+    if (const int p = speed_trial::trial.phase()) v = p & speed_trial::kBarriersOld ? 0 : p & speed_trial::kBarriersNext ? 3 : v;   // (RX_VK_TRIAL)
+    barrier_lean::mode.store(barrier_lean::able.load(std::memory_order_relaxed) ? std::clamp(v, 0, barrier_lean::kMost) : 0, std::memory_order_relaxed);
+}
+namespace {
+struct BarrierWhy {   // (what asked for the full barriers recorded: a handful of literals, told apart by their address)
+    std::atomic<const char*> why{nullptr};
+    std::atomic<int64_t> n{0};
+};
+BarrierWhy barrier_whys[40];
+void barrier_why_note(const char* why) {
+    for (BarrierWhy& w : barrier_whys) {
+        const char* have = w.why.load(std::memory_order_relaxed);
+        if (!have && w.why.compare_exchange_strong(have, why, std::memory_order_relaxed)) have = why;
+        if (have != why) continue;
+        w.n.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+}
+} // namespace
+std::string barrier_whys_take(double frames) {   // (since the last call, the most first: "dispatch 113.5; ...")
+    std::vector<std::pair<int64_t, const char*>> v;
+    for (BarrierWhy& w : barrier_whys)
+        if (const int64_t n = w.n.exchange(0, std::memory_order_relaxed)) v.push_back({n, w.why.load(std::memory_order_relaxed)});
+    std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::string s;
+    for (const auto& [n, why] : v) {
+        char b[160];
+        snprintf(b, sizeof b, "%s%s %.1f", s.empty() ? "" : "; ", !strncmp(why, "barrier ", 8) ? why + 8 : why, n / frames);
+        s += b;
+    }
+    return s;
+}
+
 // (longshot) A full barrier right after another one on the same command buffer, no command that does or orders GPU work in between
 // (vk_work.h counts them), orders nothing the first did not: left out. The game's own barrier (end of a pass), then the next pass's
 // start barrier, then a dispatch's, were two or three in a row. RX_VK_BARRIER_DEDUPE_OFF=1: all recorded, as before.
-void full_barrier(VkCommandBuffer cmd, const char* why) {
+void full_barrier(VkCommandBuffer cmd, const char* why, bool keep) {
     static const bool off = env_on("RX_VK_BARRIER_DEDUPE_OFF");
     const bool dedupe = !off;   // (the count and the last barrier are the recording thread's own: vk_work.h)
-    if (dedupe && cmd == last_barrier_cmd && work_epoch == last_barrier_epoch) {
+    // (keep: a barrier just before that left the GPU's L2 cache alone, barrier_lean.h, did not do what this one is for)
+    const bool lean = keep && barrier_lean::able.load(std::memory_order_relaxed), again = lean && (barrier_lean::notes.of(cmd) & barrier_lean::kLean);
+    if (dedupe && !again && cmd == last_barrier_cmd && work_epoch == last_barrier_epoch) {
         st_barriers_left_out.fetch_add(1, std::memory_order_relaxed);
         return;
     }
+    if (lean) barrier_lean::notes.add(cmd, barrier_lean::kMemory);
+    barrier_why_note(why);
     st_barriers_made.fetch_add(1, std::memory_order_relaxed);
     GprofSpan gp(cmd, why);   // (RX_VK_PASS_TIMING: what a barrier costs the GPU that has nothing left to wait for)
     VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
@@ -5511,6 +5570,7 @@ void pass_start_barrier(VkCommandBuffer cmd) {
 
 void texture_begin_recording(VkCommandBuffer upload, uint64_t value) {
     last_barrier_cmd = VK_NULL_HANDLE;   // (a new recording: its command buffers start afresh, whatever their handles held)
+    barrier_lean_begin_recording();   // (RX_VK_BARRIER_LEAN read for the recording; HOS_AB flips between recordings)
     up_cmd = upload;
     up_rec_id = next_rec_id.fetch_add(1, std::memory_order_relaxed);
     if (value != rec_value) epoch++;   // (a submission's parts check a texture's memory once: nothing is collected between)
@@ -5536,7 +5596,7 @@ bool texture_uploads_recorded() {
     bc3_group_flush();   // (the texel route's pending encodes and copies, before the closing barrier)
     if (memory_rb_refresh(up_cmd)) up_used = true;   // (readback pages from guest memory, last of the uploads)
     memory_table_flush();   // (vk_memory.cpp: the page table's changes, after this recording's mirror copies)
-    if (up_used) full_barrier(up_cmd);   // (before the recording that reads them)
+    if (up_used) full_barrier(up_cmd, "barrier (uploads' end)", true);   // (before the recording that reads them)
     return up_used;
 }
 

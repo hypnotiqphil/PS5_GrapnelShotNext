@@ -37,6 +37,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PREFIX = r'''
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan_core.h>
+#include "barrier_lean.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -258,7 +259,7 @@ def main():
     parts = [block(replay, "BufferRef gpu_piece_bind(uint64_t gpu, uint64_t& n) {"),
              block(replay, "bool gpu_put(VkCommandBuffer cmd, const BufferRef& b, const uint8_t* d, uint64_t k) {"),
              block(replay, "struct UbBatch {") + ";", add, emit, flush]
-    barrier = block((vk / "vk_texture.cpp").read_text(encoding="utf-8"), "void full_barrier(VkCommandBuffer cmd, const char* why) {")
+    barrier = block((vk / "vk_texture.cpp").read_text(encoding="utf-8"), "void full_barrier(VkCommandBuffer cmd, const char* why, bool keep) {")
     texture_h = (vk / "vk_texture.h").read_text(encoding="utf-8")
     declaration = between(texture_h, "void full_barrier(", "\n")
     work = (vk / "vk_work.h").read_text(encoding="utf-8")
@@ -266,7 +267,7 @@ def main():
     # note_other_work; defined here as vk_texture.cpp defines them)
     note = between(work, "namespace mkwvk {\nextern thread_local uint64_t work_epoch;", "} // namespace mkwvk")[len("namespace mkwvk {"):]
     for want in ("extern thread_local uint64_t work_epoch;", "extern thread_local bool other_work_since_barrier;",
-                 "inline void note_work()", "inline void note_other_work()"):
+                 "inline void note_work()", "inline void note_other_work(bool seen = false)"):
         if want not in note:
             raise SystemExit("FAIL: vk_work.h: not found: " + want)
     note += "thread_local uint64_t work_epoch = 0;\nthread_local bool other_work_since_barrier = true;\n"
@@ -275,9 +276,10 @@ def main():
              "GprofGlue::~GprofGlue() {}\n")
     wrappers = [between(work, "#define " + name + "(", "\n")
                 for name in ("MKWVK_CMD0_", "MKWVK_CMD0", "MKWVK_GLUE", "vkCmdPipelineBarrier2", "vkCmdUpdateBuffer", "vkCmdCopyBuffer")]
+    wrappers += [line for line in work.splitlines() if line.startswith(("#define MKWVK_LEAVES(", "#define MKWVK_MEMORY ", "#define MKWVK_COPIED ", "#define MKWVK_TARGETS "))]
     prefix = PREFIX.replace("@@BUFFERREF@@", block((vk / "vk_internal.h").read_text(encoding="utf-8"), "struct BufferRef {")) \
                    .replace("@@UBUPDATE@@", block(replay, "struct UbUpdate {") + ";")
-    source = (prefix + note + "\n}\n" + "\n".join(wrappers) + "\nnamespace mkwvk {\n" + declaration + "\n" + barrier + "\n" +
+    source = (prefix + note + "\n}\n" + "\n".join(wrappers) + "\nnamespace mkwvk {\nstatic void barrier_why_note(const char*) {}\n" + declaration + "\n" + barrier + "\n" +
               "\n".join(parts) + SUFFIX)
     overlap = ("    if (next != b.held.end() && next->first < at + k) return false;\n"
                "    if (next != b.held.begin() && std::prev(next)->second > at) return false;\n")
@@ -299,7 +301,7 @@ def main():
             cpp, exe = Path(tmp) / (name + ".cpp"), Path(tmp) / (name + (".exe" if os.name == "nt" else ""))
             cpp.write_text(text, encoding="utf-8")
             cmd = [args.cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers",
-                   "-Wno-unused-parameter", "-I" + str(args.headers), str(cpp), "-o", str(exe)]
+                   "-Wno-unused-parameter", "-I" + str(args.headers), "-I" + str(vk), str(cpp), "-o", str(exe)]
             if os.name == "nt":
                 cmd.append("-static")
             build = subprocess.run(cmd, capture_output=True, text=True, timeout=120)

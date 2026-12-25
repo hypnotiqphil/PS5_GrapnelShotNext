@@ -234,7 +234,8 @@ static VkCommandBuffer alloc_cb() {
     return &cb_pool.back();
 }
 
-static void full_barrier(VkCommandBuffer cmd) {
+static void barrier_lean_begin_recording() {}
+static void full_barrier(VkCommandBuffer cmd, const char* = nullptr, bool = false) {
     if (cmd != active_cb) fail("full_barrier on inactive command buffer");
     if (cmd == last_barrier_cmd) return;
     last_barrier_cmd = cmd;

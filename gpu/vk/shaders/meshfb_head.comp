@@ -1,0 +1,46 @@
+#version 460
+// (ps5, Grapnel Shot Next) The headers of a batch of the mesh fallback's draws (gpu/vk/fallback_pack.h, RX_VK_FB_PACK), an invocation a draw.
+// After Longshot Oberon's shaders/meshfb_pack.comp (rimidalv333, GPL-3.0), whose idea it is that a shader makes them and reads the game's count itself.
+// step 0, before the batch's stages: each slice's header (emit_spirv.h MESH_FALLBACK_*): the draw's command with no vertices and one instance, the
+//         allocator at 0, and the mesh stage's dispatch: an indirect draw's workgroups, by the count the game's culling wrote; a task stage counts
+//         its own into it.
+// step 1, after them: what each indirect draw wanted, for the frames to come (the allocator counts the records left out too).
+// glslangValidator -V --target-env vulkan1.3 --vn MESHFB_HEAD_COMP_SPV -o meshfb_head_comp_spv.h meshfb_head.comp
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(local_size_x = 32) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words { uint w[]; };
+struct Row {
+    uvec2 head;   // (device addresses: a slice's header; an indirect draw's count, 0 for a direct one)
+    uvec2 args;
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Table { Row r[]; };
+layout(push_constant) uniform P {
+    Table table;
+    uvec2 told;   // (step 1: two words a draw, the records it wanted and its workgroups)
+    uint count;
+    uint step;
+} pc;
+const uint kCapacity = 65535u;   // (MESH_FALLBACK_CAPACITY: a workgroup past it outputs nothing)
+void main() {
+    const uint i = gl_LocalInvocationID.x;
+    if (i >= pc.count) return;
+    const Row r = pc.table.r[i];
+    const bool indirect = any(notEqual(r.args, uvec2(0u)));
+    Words h = Words(r.head);
+    if (pc.step == 0u) {
+        const uint groups = indirect ? min(Words(r.args).w[0], kCapacity) : 0u;
+        h.w[0] = 0u;       // (vertexCount)
+        h.w[1] = 1u;       // (instanceCount)
+        h.w[2] = 0u;       // (firstVertex)
+        h.w[3] = 0u;       // (firstInstance)
+        h.w[4] = 0u;       // (the allocator)
+        h.w[5] = groups;   // (the mesh stage's dispatch)
+        h.w[6] = 1u;
+        h.w[7] = 1u;
+    } else if (indirect) {
+        Words t = Words(pc.told);
+        t.w[i * 2u] = h.w[4];
+        t.w[i * 2u + 1u] = h.w[5];
+    }
+}

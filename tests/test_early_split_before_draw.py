@@ -85,7 +85,7 @@ static void fallback_batch_flush(VkCommandBuffer&) {}
 static void flush_ub_updates(VkCommandBuffer&) {}
 static void memory_end_submission(VkCommandBuffer&, uint64_t) {}
 static void memory_begin_submission() {}
-static void full_barrier(VkCommandBuffer&, const char*) {}
+static void full_barrier(VkCommandBuffer&, const char*, bool = false) {}
 static void occ_copy_part(VkCommandBuffer&) {}
 static void submit_recording(Recording&, bool) {}
 size_t ub_first_of_recording = 0;   // (not static: written only, as split_part does)

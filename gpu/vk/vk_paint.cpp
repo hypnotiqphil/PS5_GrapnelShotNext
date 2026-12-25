@@ -33,6 +33,7 @@
 #include "vk_builtin_spv.h"   // (RX_VK_SHADER_DIR)
 #include "vk_draw.h"          // (extern_guarded_graphics, extern_guarded_shader_module)
 #include "vk_game_font.h"     // (the game's font files; stb_truetype, a static copy)
+#include "barrier_lean.h"     // (this file's commands are not vk_work.h's: what they leave for the next barrier is noted here)
 #include "settings/options.h"          // (settings_now's hdr_paper_white: the overlays' white on an HDR10 display)
 #include "vk_lang.h"     // (the menu's language: the letters its fonts need, script_fonts)
 #include "shaders/paint_frag_spv.h"
@@ -888,6 +889,7 @@ void layout(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayou
     VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
     d.imageMemoryBarrierCount = 1, d.pImageMemoryBarriers = &b;
     vkCmdPipelineBarrier2(cmd, &d);
+    barrier_lean::notes.add(cmd, barrier_lean::kUnknown);   // (each upload, page and pop-out goes through here before and after)
 }
 /// tex's pixels in rect (x, y, w, h), in its image's format, into dst
 void pixels(const Texture& tex, int x, int y, int w, int h, unsigned char* dst) {

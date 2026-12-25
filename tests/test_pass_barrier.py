@@ -73,6 +73,14 @@ NOT_COUNTED = {
     "vkCmdResetQueryPool": "the timestamps' query pools reset before they are written",
     "vkCmdWriteBufferMarkerAMD": "AMD's breadcrumbs (a device lost's report): read by the CPU after the fact",
 }
+# (ps5: what each command leaves for its command buffer's next barrier, barrier_lean.h; test_barrier_lean.py has what that is for. A draw, a
+# dispatch and a query leave nothing: a pass's own begin and end say that its targets were written)
+MEMORY, COPIED, TARGETS = "MKWVK_MEMORY", "MKWVK_COPIED", "MKWVK_TARGETS"
+LEAVES = {**{f: MEMORY for f in ("vkCmdUpdateBuffer", "vkCmdCopyQueryPoolResults", "vkCmdResetQueryPool", "vkCmdWriteBufferMarkerAMD")},
+          "vkCmdCopyBuffer": COPIED, "vkCmdFillBuffer": COPIED,
+          **{f: MEMORY + " | " + TARGETS for f in ("vkCmdCopyBufferToImage", "vkCmdCopyImageToBuffer", "vkCmdCopyImage", "vkCmdBlitImage",
+                                                   "vkCmdResolveImage", "vkCmdClearColorImage", "vkCmdClearDepthStencilImage")},
+          "vkCmdClearAttachments": TARGETS}
 # (files that call vkCmd* without vk_work.h, and why that is right)
 UNWRAPPED_OK = {
     "vk_coopmat.cpp": "the cooperative-matrix probe at start: its own command pool, buffer, submit and fence wait",
@@ -143,15 +151,21 @@ def check_sources():
                    % (unsorted, sorted((DRAW_PASS | OTHER_WORK) - set(macros))))
     for f, body in macros.items():
         count = "note_work" if f in DRAW_PASS else "note_other_work" if f in OTHER_WORK else None
-        # (the count, then the diagnostics' call count and GPU profile glue span, which record nothing, then the recorder's
-        # packer, vk_recorder.h rx_*: the driver's call, now or deferred in order)
-        shape = re.fullmatch(r"\((?:::mkwvk::(note_work|note_other_work)\(\), )?(?:::mkwvk::call_count\(::mkwvk::CK_\w+\), )?"
-                             r"(?:MKWVK_GLUE\(\"%s\", __VA_ARGS__\), )?::mkwvk::rec::rx_%s\(__VA_ARGS__\)\)" % (f, f), body.strip())
-        if not shape or shape.group(1) != count:
+        # (the count, then the diagnostics' call count and GPU profile glue span, which record nothing, then what it leaves for the next
+        # barrier, then the recorder's packer, vk_recorder.h rx_*: the driver's call, now or deferred in order)
+        leaves = ("::mkwvk::barrier_pass(MKWVK_CMD0(__VA_ARGS__), %s), " % ("true" if f == "vkCmdBeginRendering" else "false")
+                  if f in ("vkCmdBeginRendering", "vkCmdEndRendering") else "MKWVK_LEAVES(%s, __VA_ARGS__), " % LEAVES[f] if f in LEAVES else "")
+        if f == "vkCmdUpdateBuffer":
+            leaves = "::mkwvk::barrier_before_update(MKWVK_CMD0(__VA_ARGS__)), " + leaves
+        call = "::mkwvk::barrier_call(__VA_ARGS__))" if f == "vkCmdPipelineBarrier2" else "::mkwvk::rec::rx_%s(__VA_ARGS__))" % f
+        shape = re.fullmatch(r"\((?:::mkwvk::(?:(note_work)\(\)|(note_other_work)\(true\)), )?(?:::mkwvk::call_count\(::mkwvk::CK_\w+\), )?"
+                             r"(?:MKWVK_GLUE\(\"%s\", __VA_ARGS__\), )?" % f + re.escape(leaves + call), body.strip())
+        if not shape or (shape.group(1) or shape.group(2)) != count:
             bad.append("vk_work.h: %s is not counted as %s, then the driver's call: %s" % (f, count or "nothing", body))
     for want in ("extern thread_local uint64_t work_epoch;", "extern thread_local bool other_work_since_barrier;",
                  "inline void note_work() { work_epoch++; }",
-                 "inline void note_other_work() { work_epoch++, other_work_since_barrier = true; }"):
+                 "inline void note_other_work(bool seen = false) {\n    work_epoch++, other_work_since_barrier = true;\n"
+                 "    if (!seen) barrier_lean::notes.library();\n}"):
         if want not in work:
             bad.append("vk_work.h: not found: " + want)
     texture = (VK / "vk_texture.cpp").read_text(encoding="utf-8")
@@ -183,8 +197,10 @@ def check_sources():
                 if c not in macros and not STATE_ONLY.match(c) and c not in NOT_COUNTED:
                     bad.append("%s calls %s, which vk_work.h does not count: wrap it (work or other work), or say here why "
                                "it writes nothing a pass reads" % (path.name, c))
-            if text.rfind('#include "vk_work.h"') != text.rfind("#include"):
-                bad.append("%s: vk_work.h is not its last include" % path.name)
+            for later in re.findall(r'^#include "([^"]+)"', text[text.rfind('#include "vk_work.h"') + 1:], re.M):
+                header = path.parent / later   # (ps5: headers with no command in them come after it in some files)
+                if not header.exists() or re.search(r"\bvkCmd\w+\s*\(", code(header.read_text(encoding="utf-8", errors="replace"))):
+                    bad.append("%s: vk_work.h is not its last include: %s after it has commands of its own" % (path.name, later))
         elif used:
             unwrapped[path.name] = used
     for name, used in unwrapped.items():
@@ -210,6 +226,7 @@ def check_sources():
 FIXTURE = r'''
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan_core.h>
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -217,8 +234,14 @@ FIXTURE = r'''
 #include <cstring>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
+#include "barrier_lean.h"
+#include "speed_trial.h"
 namespace mkwvk {
+struct { VkDriverId driver_id = VK_DRIVER_ID_MESA_RADV; } dev;
+struct Host { int (*ab_value)(const char*, int); };
+Host* host = nullptr;
 bool env_on(const char*) { return false; }   // (RX_VK_BARRIER_DEDUPE_OFF unset: the dedupe on)
 void logf(const char*, ...) {}
 struct GprofSpan { GprofSpan(VkCommandBuffer, const char*) {} };
@@ -403,11 +426,12 @@ def fixture_source():
     # (the last full barrier's command buffer is declared further up, before upload_astc_gpu, which forgets it)
     barriers = (between(texture, "thread_local VkCommandBuffer last_barrier_cmd = VK_NULL_HANDLE;", "\n") + "\n" +
                 between(texture, "thread_local uint64_t work_epoch = 0;", "void texture_begin_recording("))
-    for want in ("void full_barrier(VkCommandBuffer cmd, const char* why) {", "void pass_start_barrier(VkCommandBuffer cmd) {",
+    for want in ("void full_barrier(VkCommandBuffer cmd, const char* why, bool keep) {", "void pass_start_barrier(VkCommandBuffer cmd) {",
                  "bool game_fragment_barrier(VkCommandBuffer cmd, int32_t bits) {"):
         if want not in barriers:
             raise SystemExit("FAIL: vk_texture.cpp: %s is no longer between the counts and texture_begin_recording" % want)
-    return FIXTURE.replace("@@WORK@@", work_ns).replace("@@MACROS@@", macros).replace("@@BARRIERS@@", barriers)
+    declared = between((VK / "vk_texture.h").read_text(encoding="utf-8"), "void full_barrier(VkCommandBuffer cmd", "\n") + "\n"
+    return FIXTURE.replace("@@WORK@@", work_ns).replace("@@MACROS@@", macros).replace("@@BARRIERS@@", declared + barriers)
 
 
 # Broken copies, each of which the compiled check must catch: (what, the text, the text in its place)
@@ -416,7 +440,7 @@ BROKEN = [
      "if (always_full || cmd != last_barrier_cmd ||"),
     ("another command buffer trusted", "other_work_since_barrier || cmd != last_barrier_cmd || work_epoch",
      "other_work_since_barrier || work_epoch"),
-    ("a dispatch counted as a draw pass's work", "#define vkCmdDispatch(...) (::mkwvk::note_other_work(),",
+    ("a dispatch counted as a draw pass's work", "#define vkCmdDispatch(...) (::mkwvk::note_other_work(true),",
      "#define vkCmdDispatch(...) (::mkwvk::note_work(),"),
     ("the full barrier not clearing the other work", "    other_work_since_barrier = false;\n", "\n"),
     ("the counts shared between threads", "thread_local bool other_work_since_barrier", "bool other_work_since_barrier"),
@@ -445,7 +469,7 @@ def build(cxx, headers, text, path):
     path.with_suffix(".cpp").write_text(text, encoding="utf-8")
     exe = path.with_suffix(".exe")
     cmd = [cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers", "-Wno-unused-parameter",
-           "-Wno-unused-function", "-pthread", "-I" + str(headers), str(path.with_suffix(".cpp")), "-o", str(exe)]
+           "-Wno-unused-function", "-pthread", "-I" + str(headers), "-I" + str(VK), str(path.with_suffix(".cpp")), "-o", str(exe)]
     if os.name == "nt":
         cmd.append("-static")
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)

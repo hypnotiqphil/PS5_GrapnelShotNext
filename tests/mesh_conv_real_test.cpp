@@ -47,6 +47,7 @@ VkBuffer mesh_ring = 2, mesh_conv_buf = 0, fallback_draw_records = 0;
 uint64_t mesh_conv_off = 0, fallback_indirect_input = 0, fallback_payload_address = 0, fallback_records_address = 0;
 VkDeviceSize fallback_draw_offset = 0;   // (RX_VK_FALLBACK_OVERLAP's slice: 0 here)
 uint32_t fallback_fit_shift = 0;
+bool fallback_pack_on = false;   // (RX_VK_FB_PACK: draw() leaves the conversion to fallback_record)
 int mesh_mode = 2;
 std::atomic<bool> mesh_ring_filled{true};
 std::atomic<uint64_t> mesh_ring_pos{0};
@@ -104,5 +105,12 @@ int main() {
     assert(copies[1].srcOffset == 24 && copies[1].dstOffset == 60 && copies[1].size == 4);
     assert(mesh_conv_buf == mesh_ring && mesh_conv_off == 48);
     assert(fallback_record(cmd, p, d));
-    assert(dispatch_buf == mesh_ring && dispatch_off == 48);
+    assert(dispatch_buf == mesh_ring && dispatch_off == 48 && copies.size() == 2);
+    // (with batches that read the count themselves, a draw drawn alone converts it there, once; a direct one has nothing to convert)
+    fallback_pack_on = true, copies.clear(), mesh_conv_buf = VK_NULL_HANDLE, dispatch_buf = VK_NULL_HANDLE;
+    assert(fallback_record(cmd, p, d));
+    assert(copies.size() == 2 && mesh_conv_buf == mesh_ring && dispatch_buf == mesh_ring && dispatch_off == mesh_conv_off);
+    d.indirect = 0, copies.clear(), mesh_conv_buf = VK_NULL_HANDLE, dispatch_buf = VK_NULL_HANDLE;
+    assert(fallback_record(cmd, p, d));
+    assert(copies.empty() && mesh_conv_buf == VK_NULL_HANDLE && dispatch_buf == VK_NULL_HANDLE);
 }

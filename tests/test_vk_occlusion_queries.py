@@ -832,7 +832,7 @@ def check_wiring(replay, draw):
     # (a part's end: split_part, which maybe_split and early_split end a part with)
     for marker, c in (("void split_part(VkCommandBuffer& cmd) {", "cmd"), ("void finish_recording(uint64_t value) {", "r.cmd")):
         body = block(replay, marker)
-        end = body.index('full_barrier(%s, "barrier (recording end)");' % c)
+        end = body.index('full_barrier(%s, "barrier (recording end)", true);' % c)
         assert end < body.index("occ_copy_part(%s);" % c) < body.index("submit_recording("), marker
     assert "occ_part_lo = UINT64_MAX, occ_part_hi = 0;" in block(replay, "void submit_recording(")
     # draw(): the guard made after StatsQuery (it ends first, inside the pass: StatsQuery's end copies outside it); every

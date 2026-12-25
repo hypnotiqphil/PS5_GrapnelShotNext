@@ -37,14 +37,14 @@ def main():
     caller='if (!burst_open && dump_pending()) wait_value(value), dump_write();'
     assert caller in replay
     fixture=(ROOT/'tests/dump_readback_test.cpp').read_text(encoding='utf-8')
-    fixture=fixture.replace('/* FULL_BARRIER */',block(texture,'void full_barrier(').replace('const char* why)', 'const char* why = "test")'))
+    fixture=fixture.replace('/* FULL_BARRIER */',block(texture,'void full_barrier(').replace('const char* why, bool keep)', 'const char* why = "test", bool keep = false)'))
     fixture=fixture.replace('/* SOURCE */',source).replace('/* CALLER */',caller)
     with tempfile.TemporaryDirectory(prefix='dump-readback-') as tmp:
         tmp=Path(tmp)
         cpp,exe=tmp/'fixture.cpp',tmp/'fixture.exe'
         cpp.write_text(fixture,encoding='utf-8')
         flags=['-fsanitize=address,undefined','-fno-omit-frame-pointer'] if a.sanitize else []
-        subprocess.run([a.cxx,'-std=c++20', '-include', ENV_ON_H,'-O1','-Wall','-Wextra','-Werror','-Wno-missing-field-initializers',*flags,'-I'+str(a.headers),str(cpp),'-o',str(exe)],check=True)
+        subprocess.run([a.cxx,'-std=c++20', '-include', ENV_ON_H,'-O1','-Wall','-Wextra','-Werror','-Wno-missing-field-initializers',*flags,'-I'+str(a.headers),'-I'+str(a.source/'gpu/vk'),str(cpp),'-o',str(exe)],check=True)
         cases=['float','uint','sint','nan-inf','d16','d24','d32','depth-scaled','rgb9e5','ssbo','ssbo-tail','raw','stats','empty']
         for case in cases:
             for coherent,implicit in [(1,1),(1,0),(0,1),(0,0)]:

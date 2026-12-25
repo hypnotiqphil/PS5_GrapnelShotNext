@@ -395,6 +395,7 @@ def build(cxx, headers, out, recorder_text, name, replay=None):
     (d / "vk_loader.h").write_text(recsync.test_loader(), encoding="utf-8")
     work = (VK / "vk_work.h").read_text(encoding="utf-8")
     (d / "vk_work.h").write_text(work, encoding="utf-8")
+    (d / "barrier_lean.h").write_text((VK / "barrier_lean.h").read_text(encoding="utf-8"), encoding="utf-8")
     (d / "vk_recorder.h").write_text(recorder_text, encoding="utf-8")
     for h in ("gpu_wait_stats.h", "vk_new.h", "part_adaptive_fast.h"):
         shutil.copyfile(VK / h, d / h)

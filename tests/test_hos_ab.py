@@ -379,6 +379,11 @@ WIRED = {
     # (read at each recording's start: a batch of the mesh fallback's draws is drawn before its recording ends, so each recording
     # batches or not, whole; the records buffer has the slices' room either way, and a draw alone pushes a shift of 0)
     "RX_VK_FALLBACK_OVERLAP": "gpu/vk/vk_draw.cpp",
+    # (the same: a batch's slices are placed and drawn from before its recording ends, and what the GPU tells of them is heard later whatever the
+    # switch says by then)
+    "RX_VK_FB_PACK": "gpu/vk/vk_draw.cpp",
+    # (read at each recording's start: the notes a barrier goes by are the command buffer's own, begun anew with it)
+    "RX_VK_BARRIER_LEAN": "gpu/vk/vk_texture.cpp",
     # (read at each recording's start: when mode changes, gpu_wrote and gpu_owned migrate cleanly between legacy std::map and
     # the 2-level B-Trees via sync_from/sync_to, and TexGetMemo hits validate against destroy_gen)
     "RX_VK_TEX_BTREE_GET_FAST": "gpu/vk/vk_texture.cpp",

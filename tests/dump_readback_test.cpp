@@ -1,6 +1,7 @@
 #define VK_NO_PROTOTYPES
 #define _CRT_SECURE_NO_WARNINGS
 #include <vulkan/vulkan.h>
+#include "barrier_lean.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -49,6 +50,7 @@ VkCommandBuffer last_barrier_cmd{};
 uint64_t last_barrier_epoch=UINT64_MAX;
 std::atomic<int64_t> st_barriers_left_out{0}, st_barriers_made{0};
 struct GprofSpan { GprofSpan(VkCommandBuffer,const char*){} };
+void barrier_why_note(const char*) {}
 void logf(const char* format,...) {
     char b[2048];va_list a;va_start(a,format);vsnprintf(b,sizeof b,format,a);va_end(a);lines.emplace_back(b);
 }

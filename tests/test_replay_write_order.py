@@ -138,7 +138,7 @@ struct GprofSpan {
     uint64_t bytes = 0;
     int items = 0;
 };
-void full_barrier(VkCommandBuffer cmd, const char* = nullptr) {
+void full_barrier(VkCommandBuffer cmd, const char* = nullptr, bool = false) {
     rule(cmd == kCb, "a barrier in another command buffer");
     cmds.push_back({Cmd::Barrier});
     pending.clear();

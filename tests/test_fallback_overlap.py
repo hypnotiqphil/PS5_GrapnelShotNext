@@ -68,7 +68,10 @@ def check_source():
     if "MESH_FALLBACK_FIT_SHIFT_PUSH_OFFSET, &fallback_fit_shift, 4);" not in push:
         raise SystemExit("vk_draw.cpp: fallback_push_data no longer pushes the slice's shift to the kept compute")
     keep = body(draw, "bool fallback_keep(")
-    shift_at = keep.find("fallback_fit_shift = fallback_slice_shift();")
+    # (0 with RX_VK_FB_PACK, whose slices get their size, in the same push block, at the batch's end: tests/test_fallback_pack.py)
+    if "const uint32_t shift = fallback_pack_on ? 0 : fallback_slice_shift();" not in keep:
+        raise SystemExit("vk_draw.cpp: fallback_keep no longer takes its slice's shift from the batch's size")
+    shift_at = keep.find("fallback_fit_shift = shift;")
     push_at = keep.find("fallback_push_data(p, d.first_task, c.push);")
     if shift_at < 0 or push_at < 0:
         raise SystemExit("vk_draw.cpp: fallback_keep no longer sets its slice's shift and fills the kept push block")

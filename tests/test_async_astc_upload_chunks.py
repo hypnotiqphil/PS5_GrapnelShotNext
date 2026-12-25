@@ -124,7 +124,7 @@ void gprof_rebind_upload(int, VkCommandBuffer upload) {
     g_gprof_rebinds++;
     g_gprof_upload_cb = upload;
 }
-void full_barrier(VkCommandBuffer, const char* = nullptr) {}
+void full_barrier(VkCommandBuffer, const char* = nullptr, bool = false) {}
 void queue_flush_locked() {}
 void* reflex_submit_id(void*) { return nullptr; }
 bool memory_sparse_wait(VkSemaphoreSubmitInfo*) { return false; }

@@ -280,7 +280,10 @@ void texture_unswizzle_stats(int64_t* bytes, int64_t* ns);
 uint64_t texture_bytes();
 /// A full memory barrier (all commands, all accesses): what separates dependent work for now
 /// (why: its label in RX_VK_PASS_TIMING's barrier lines)
-void full_barrier(VkCommandBuffer cmd, const char* why = "barrier (other)");
+/// keep: with the GPU's L2 cache written back too, whatever RX_VK_BARRIER_LEAN says (barrier_lean.h: a recording's end)
+void full_barrier(VkCommandBuffer cmd, const char* why = "barrier (other)", bool keep = false);
+/// The full barriers recorded since the last call, a frame, by what asked for them
+std::string barrier_whys_take(double frames);
 inline bool is_depth_texture(const Texture* t) {
     return t && (t->aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) != 0;
 }

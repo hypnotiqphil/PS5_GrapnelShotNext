@@ -35,8 +35,9 @@ licences and notices, in their folders or their files' headers.
   (`host/posix/tsc_clock.h`) is after his in heydemoura's PS5_Longshot, and the microphone (`host/posix/ps5_mic.h`) after his
   [PS5_RetroArch](https://github.com/mihawk-99/PS5_RetroArch)'s.
 - **[rimidalv333](https://github.com/rimidalv333)**: [Longshot Oberon](https://github.com/rimidalv333/longshot-oberon) (GPL-3.0), after which
-  the shader modules are kept packed, reflections are drawn on every Nth round, ended threads give their stacks back, and FFmpeg is built
-  for the console.
+  the shader modules are kept packed, reflections are drawn on every Nth round, ended threads give their stacks back, FFmpeg is built
+  for the console, a barrier leaves the GPU's caches alone where it can (`gpu/vk/barrier_lean.h`), and the foliage's draws are prepared side by
+  side (`gpu/vk/fallback_pack.h`).
 - **[ps5-payload-dev](https://github.com/ps5-payload-dev)**: the payload SDK, the ELF loader, and John Törnblom's
   [ftpsrv](https://github.com/ps5-payload-dev/ftpsrv), which the program sends to a PS5 that has no FTP server running.
 - **[heydemoura/PS5_Longshot](https://github.com/heydemoura/PS5_Longshot)** (Heyde Moura): the PS5 port of Longshot whose builder was the model

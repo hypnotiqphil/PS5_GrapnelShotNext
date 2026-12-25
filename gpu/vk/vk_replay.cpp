@@ -98,6 +98,7 @@ extern "C" volatile uint64_t hos_ps5_replay_cpus;   // (ps5, lot 66: host/posix/
 #include "present_pace.h"   // (the present pacer without frame generation: presenter_loop)
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
 #include "vk_gputrail.h"   // (ps5: the GPU trail, RX_VK_GPU_TRAIL: vk_trail_timelines)
+#include "speed_trial.h"   // (ps5: RX_VK_TRIAL)
 #ifdef __PROSPERO__
 extern "C" unsigned long rx_ps5_mesh_draws;   // (host/rx_backend.c: mesh draws recorded, for the stage trail's lines)
 extern "C" void hos_ps5_trail(const char* fmt, ...);
@@ -710,9 +711,38 @@ bool fo_tracking();
 // frames presented with each, so that the log can give each side's GPU time a frame (the frame trace has no GPU time column).
 // A recording's value: -1 outside the A/B (its warm-up, none set)
 int rec_mc_mode[kRecordings];
+int64_t rec_trial[kRecordings];   // (ps5, speed_trial.h: the window a recording is counted in)
+std::atomic<int64_t> render_jobs_ns{0};   // (ps5: the render thread's jobs, all of the run)
 int64_t st_gpu_mc_ns[3], st_mc_frames[3];
 bool ab_running() {
     return host->ab_frame && host->now_ns && host->ab_frame(0, host->now_ns()) >= 0;
+}
+/// (ps5, speed_trial.h) RX_VK_TRIAL=<minutes>: the frame that was just recorded, and what a window that is over came to
+void speed_trial_present() {
+    using speed_trial::trial;
+    static const bool asked = [] {
+        const std::chrono::year_month_day d{std::chrono::floor<std::chrono::days>(std::chrono::system_clock::now())};
+        const speed_trial::Asked a = speed_trial::asked(getenv("RX_VK_TRIAL"), (int)d.year() * 10000 + (int)(unsigned)d.month() * 100 + (int)(unsigned)d.day());
+        if (a.minutes <= 0) return false;
+        trial.begin(a.minutes, a.next);
+        logf("vk: trial: for %.1f minutes in the game's scenes the barriers and the foliage are drawn the old and the new way in turn (RX_VK_TRIAL)", a.minutes);
+        return true;
+    }();
+    if (!asked || !trial.on()) return;
+    static int64_t last_draws, last_jobs;
+    int64_t draws, sk, di, pl;
+    draw_stats(&draws, &sk, &di, &pl);
+    const int64_t jobs = render_jobs_ns.load(std::memory_order_relaxed);
+    int64_t index = 0;
+    speed_trial::Window w;
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (trial.present(now, draws - last_draws, jobs - last_jobs, &index, &w) && w.frames)
+        logf("vk: trial: window %lld phase %d (barriers %s, foliage %s): %lld frames, %.2f ms each, GPU %.3f ms, render thread %.3f ms, %.0f draws", (long long)index,
+             w.phase, w.phase & speed_trial::kBarriersOld ? "old" : w.phase & speed_trial::kBarriersNext ? "a step on" : "new",
+             w.phase & speed_trial::kFoliageOld ? "old" : "new", (long long)w.frames, w.wall_ns / 1e6 / w.frames, w.gpu_ns / 1e6 / w.frames,
+             w.cpu_ns / 1e6 / w.frames, (double)w.draws / w.frames);
+    if (!trial.on()) logf("vk: trial: over");
+    last_draws = draws, last_jobs = jobs;
 }
 void gpu_time_collect(Recording& r) {
     if (!ts_pool || !ts_pending[r.slot]) return fo_collect(r, nullptr);
@@ -728,6 +758,7 @@ void gpu_time_collect(Recording& r) {
                  (int64_t)(t[1] * (double)dev.props.limits.timestampPeriod), r.slot);
     st_gpu_max_ns = std::max(st_gpu_max_ns, ns);
     if (rec_mc_mode[r.slot] >= 0 && rec_mc_mode[r.slot] < 3) st_gpu_mc_ns[rec_mc_mode[r.slot]] += ns;
+    if (speed_trial::trial.on()) speed_trial::trial.gpu(rec_trial[r.slot], ns);
     fo_collect(r, t);
 }
 }   // namespace
@@ -751,6 +782,7 @@ int64_t slot_wait_ns() { return st_wait_ns; }
 namespace {
 void gpu_time_begin(Recording& r) {
     fo_recording_begin(r);   // (at every recording's start: begin_recording)
+    rec_trial[r.slot] = speed_trial::trial.window();
     if (!ts_pool) {
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
@@ -1206,6 +1238,9 @@ Recording& begin_recording(uint64_t value) {
         }
     }
     up_rec = &r;
+    // (barrier_lean.h: noted here, on the thread that records: the recorder may begin them later, SlotBegin)
+    barrier_fresh(r.cmd);
+    if (r.upload) barrier_fresh(r.upload);
     gpu_time_begin(r);
     gprof_begin_recording(r.slot, r.cmd, r.upload);
     r.value = value;
@@ -1608,7 +1643,8 @@ bool gpu_put(VkCommandBuffer cmd, const BufferRef& b, const uint8_t* d, uint64_t
     const bool update = !(b.offset & 3) && !(k & 3) && k <= 65536;
     const BufferRef s = update ? BufferRef{} : stream_copy(d, k);
     if (!update && !s) return false;
-    full_barrier(cmd);   // overlapping inline writes must reach memory in stream order
+    // (overlapping inline writes must reach memory in stream order; keep: an update goes past the GPU's L2 cache, barrier_lean.h)
+    full_barrier(cmd, "barrier (inline write)", update);
     if (update) {
         vkCmdUpdateBuffer(cmd, b.buffer, b.offset, k, d);
     } else {
@@ -2245,8 +2281,10 @@ bool fallback_batch_goes_on(uint32_t op, const uint8_t* a, uint32_t avail) {
     for (const uint32_t s : kState)
         if (op == s) return true;
     if (op != NOP_DRAW_MESH) return false;
-    const auto d = payload<nvn_p_draw_mesh>(a, avail);   // (an indirect one never: its records' count is the GPU's)
-    return fallback_batch_room(d.indirect || d.count_addr);
+    // (an indirect one: its records' count is the GPU's, so only where the batch's slices are made by what its program's draws came to of late,
+    // RX_VK_FB_PACK; never one with a count buffer)
+    const auto d = payload<nvn_p_draw_mesh>(a, avail);
+    return !d.count_addr && fallback_batch_room(d.indirect);
 }
 
 /// A draw or a dispatch: what a part is a count of (maybe_split)
@@ -2967,7 +3005,7 @@ void split_part(VkCommandBuffer& cmd) {
     const bool part_flush = dev.policy.split_ub_flush;
     if (part_flush) flush_ub_updates(cmd);
     memory_end_submission(cmd, rec_cur->part);
-    full_barrier(cmd, "barrier (recording end)");
+    full_barrier(cmd, "barrier (recording end)", true);
     occ_copy_part(cmd);
     submit_recording(*rec_cur, false);
     if (part_flush) ub_first_of_recording = ub_updates.size();
@@ -3566,7 +3604,7 @@ void finish_recording(uint64_t value) {
     end_pass(r.cmd);
     flush_ub_updates(r.cmd);
     memory_end_submission(r.cmd, r.part);
-    full_barrier(r.cmd, "barrier (recording end)");
+    full_barrier(r.cmd, "barrier (recording end)", true);
     occ_copy_part(r.cmd);
     const uint64_t oldest = oldest_unfinished();
     const uint64_t at = oldest == UINT64_MAX ? done_max : std::min(done_max, oldest - 1);
@@ -5742,6 +5780,20 @@ void log_frame_stats() {
                  "and %.1f of the game's barriers ordered in their fragment stages only (draw passes after draw passes)",
                  (made - l_made) / 120.0, (left - l_left) / 120.0, (relaxed - l_relaxed) / 120.0, (game_frag - l_game_frag) / 120.0);
             l_made = made, l_left = left, l_relaxed = relaxed, l_game_frag = game_frag;
+            const std::string whys = barrier_whys_take(120.0);
+            logf("vk: a frame: the full barriers by what asked for them: %s", whys.c_str());
+            if (barrier_lean::able.load(std::memory_order_relaxed)) {
+                static int64_t l_all, l_l2, l_targets, l_why[3];
+                const int64_t all = barrier_lean::st_all.load(std::memory_order_relaxed), l2 = barrier_lean::st_l2_left.load(std::memory_order_relaxed),
+                              targets = barrier_lean::st_targets_left.load(std::memory_order_relaxed);
+                const int64_t why[3] = {barrier_lean::st_for_copies.load(std::memory_order_relaxed), barrier_lean::st_for_beside.load(std::memory_order_relaxed),
+                                        barrier_lean::st_own_words.load(std::memory_order_relaxed)};
+                logf("vk: a frame: %.1f barriers of all kinds, %.1f of them left the GPU's L2 cache alone, %.1f its colour and depth caches too; %.1f dropped L2 for a "
+                     "buffer's copy or fill, %.1f for what is written past it, %.1f by their own words (RX_VK_BARRIER_LEAN=%d)", (all - l_all) / 120.0, (l2 - l_l2) / 120.0,
+                     (targets - l_targets) / 120.0, (why[0] - l_why[0]) / 120.0, (why[1] - l_why[1]) / 120.0, (why[2] - l_why[2]) / 120.0,
+                     barrier_lean::mode.load(std::memory_order_relaxed));
+                l_all = all, l_l2 = l2, l_targets = targets, l_why[0] = why[0], l_why[1] = why[1], l_why[2] = why[2];
+            }
             std::string fl;   // (NVN's barrier bits: ORDER_PRIMITIVES 1, ORDER_FRAGMENTS 2, ORDER_FRAGMENTS_TILED 4, ORDER_INDIRECT_DATA 8, INVALIDATE_TEXTURE 0x10, _SHADER 0x20, _TEXTURE_DESCRIPTOR 0x40, _ZCULL 0x80)
             std::lock_guard lk(st_barrier_flags_mu);
             for (const auto& [bits, n] : st_barrier_flags) {
@@ -6588,6 +6640,7 @@ void do_present(const nvn_tex* t, const int crop[4], uint64_t native_generation 
         rec::note_frame();   // (RX_VK_RECORDER_PARTS: the recorder's stats line, a frame)
         new_refuse_test(presents);
         if (ab_running()) st_mc_frames[std::clamp(mesh_conv_mode(), 0, 2)]++;   // (RX_VK_MESH_CONV's A/B: the frame's side)
+        speed_trial_present();
         wide_sides_tick();
         if (presents == 1) hang_watch_start(), gpu_hang_watch_start();
         {   // (EvilBoyce, diagnostics) RX_VK_WATCH_CPU=<present>:<gpu address>[,...] (hex addresses): from that present on, the
@@ -10019,8 +10072,8 @@ void replay_thread_main() {
         }
         update_blocked();
         if (j.kind == JOB_PRESENT && !deferred && presents % 3600 == 0) log_order_stats();
-        bh_st.job_ns[j.kind == JOB_SUBMIT ? 0 : j.kind == JOB_PRESENT ? 1 : 2] +=
-            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_start).count();
+        const int64_t job_took = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_start).count();
+        bh_st.job_ns[j.kind == JOB_SUBMIT ? 0 : j.kind == JOB_PRESENT ? 1 : 2] += job_took, render_jobs_ns.fetch_add(job_took, std::memory_order_relaxed);
         if (j.kind == JOB_PRESENT && !deferred && presents % 600 == 0) bh_log();
         if (present_held && !deferred && !cpu_wait_unmet()) held_present_run(false);
         // (RX_VK_GPU_TIMELINE: the job, handed over, begun and done; S a submit (its value, its command buffers), P a present)
@@ -10576,7 +10629,7 @@ bool replay_flush_upload(VkCommandBuffer& cur) {
     }
     if (!r) return false;
     ensure_upload_begun(*r);
-    full_barrier(cur, "barrier (upload chunk)");
+    full_barrier(cur, "barrier (upload chunk)", true);
     bool need_queue_idle = false;
     const VkResult end_res = vkEndCommandBuffer(cur);
     if (end_res != VK_SUCCESS) {
