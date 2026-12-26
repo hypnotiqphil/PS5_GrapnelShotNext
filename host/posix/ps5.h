@@ -92,6 +92,8 @@ struct hos_ps5_guest_stats {
     int zero_mode;            /* HOOKSHOT_PS5_ZERO_READS: 1 read faults map the shared zeros, -1 off (asked off, or not possible) */
     uint64_t zero_bytes;      /* units behind the shared zeros now (no memory of their own) */
     uint64_t zero_maps, zero_upgrades, zero_failures;   /* units so mapped; given memory of their own since; refused */
+    int zero_aside;           /* HOOKSHOT_PS5_ZERO_ASIDE: 1 a unit's new memory is zeroed before it is mapped at its place, 0 after */
+    uint64_t aside_units, aside_failures;   /* units so made; refused (those were zeroed at their place) */
     int reclaim_mode;         /* HOOKSHOT_PS5_ZERO_RECLAIM: 1 on (=1), -1 off (unset or 0), -2 turned itself off (a call refused), 0 no pass yet */
     uint64_t reclaim_passes;
     uint64_t reclaim_units, reclaim_rebacked;   /* units put back behind the shared zeros; of those, given memory again since */
@@ -407,6 +409,10 @@ int hos_ps5_dirty_state(const char **text);
 /* (state 3: the table reserved, a part of 256 KiB backed at its first touch) a fault's answer, and the bytes backed so far */
 int hos_ps5_dirty_fault(const void *p);
 uint64_t hos_ps5_dirty_bytes(uint64_t *refused);
+/* (25/12/2026) an address range of its own where a part is zeroed before it is mapped at its place (host/posix/ps5_dirty_part.h):
+   given by the window's hos_ps5_guest_settings, HOS_PS5_DIRTY_PART bytes */
+#define HOS_PS5_DIRTY_PART ((size_t)1 << 18)
+void hos_ps5_dirty_aside(void *at);
 
 /* ---- the process ---- */
 void hos_ps5_start(void);                          /* main's first call: /data, klog, the IEEE state, the splash */

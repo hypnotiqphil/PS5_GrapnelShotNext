@@ -958,6 +958,18 @@ static void control_picture_note(const nvn_tex *t, const int crop[4]) {
     __atomic_store_n(&control_picture, value, __ATOMIC_RELAXED);
 }
 
+#ifdef __PROSPERO__
+/* (25/12/2026) a trail line of its own: what new memory costs the threads that touch it first, now that it is zeroed at an address
+   of the window's own before it is mapped at its place (host/posix/ps5_zeroed.h) */
+static void new_memory_trail(void) {
+    struct hos_ps5_guest_stats w;
+    hos_ps5_guest_stats(&w);
+    hos_ps5_trail("new memory: %llu first touches, %.0f us each, %.0f us the longest; %llu units by %llu commits; zeroed %s: %llu units, "
+                  "%llu could not be", (unsigned long long)w.faults, w.faults ? (double)w.fault_ns / (double)w.faults / 1e3 : 0.0,
+                  (double)w.fault_ns_max / 1e3, (unsigned long long)w.commit_units, (unsigned long long)w.commits,
+                  w.zero_aside ? "before it is mapped" : "AT ITS PLACE", (unsigned long long)w.aside_units, (unsigned long long)w.aside_failures);
+}
+#endif
 /* (version 71, #2434) the game's settings as a typed snapshot; what only the renderer knows. A renderer before 71 has none
    of the three (vk->version, and the members read as null past its table) */
 int rx_settings_apply(const LsSettings *now, const LsSettings *at_start) {
@@ -1071,6 +1083,7 @@ static void nvn_present_with_generation(const nvn_tex *t, const int crop[4], uin
     if (n % 1800 == 0) {
         char mem[200], win[640];
         hos_ps5_trail("frames: %lu presented%s%s", n, hos_ps5_trail_memory(mem, sizeof mem), window_note(win, sizeof win));
+        new_memory_trail();
     }
     /* (the memory on the first and every 300th: what the renderer and the game took of flexible memory, which param.json's
        kernel.flexibleMemorySize is sized from: nx2/toolchain_ps5.py flexible_mb) */

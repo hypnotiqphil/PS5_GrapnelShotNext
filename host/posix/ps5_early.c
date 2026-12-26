@@ -27,6 +27,7 @@
 #ifdef __PROSPERO__
 #include "ps5.h"
 #include "ps5_data_folder.h"   /* (lot 80: the data folders' names) */
+#include "ps5_dirty_part.h"   /* (the write-watch table's parts) */
 #include "ps5_trail_queue.h"
 
 #include <ps5platform/kernel.h>
@@ -368,11 +369,7 @@ static int dirty_state;           /* 0 not looked at, 1 in the image's .bss, 2 b
    The game's memory lies in a few stretches of the 512 GiB, so most of the 128 MiB was never written: the area a save loads
    stopped at the memory floor with about 0.8 GiB to go. HOOKSHOT_PS5_DIRTY_WHOLE cannot be read this early: the eboot's
    build chooses (-DHOOKSHOT_PS5_DIRTY_WHOLE: the whole table at start, as before). */
-#define DIRTY_PART ((size_t)1 << 18)
-#define DIRTY_PARTS (((size_t)1 << 27) / DIRTY_PART)
-static uint8_t dirty_part_backed[DIRTY_PARTS];
-static int dirty_lock;
-static uint64_t dirty_backed_parts, dirty_refused;
+_Static_assert(DIRTY_PART == HOS_PS5_DIRTY_PART && DIRTY_BYTES == DIRTY_PARTS * DIRTY_PART, "the table's parts: ps5_dirty_part.h");
 static char dirty_text[200] = "not looked at";
 
 static void dirty_back(void) {
@@ -435,35 +432,13 @@ static void dirty_back(void) {
 
 /* A fault at p: 1 when p is in the table and its part is backed now (the access is tried again), 0 otherwise (not the table's,
    or no memory for the part: the fault goes on to the other handlers and ends the title with its address in the trail).
-   Nothing here can wait on the faulting thread: a spin lock of its own, kernel calls, no log, no heap. */
+   Nothing here can wait on the faulting thread (ps5_dirty_part.h). */
 int hos_ps5_dirty_fault(const void *p) {
     const uintptr_t a = (uintptr_t)p, at = (uintptr_t)a64_dirty;
     if (dirty_state != 3 || a < at || a >= at + DIRTY_BYTES) return 0;
-    const size_t part = (a - at) / DIRTY_PART;
-    int ok = 1;
-    while (__atomic_exchange_n(&dirty_lock, 1, __ATOMIC_ACQUIRE)) sched_yield();
-    if (!dirty_part_backed[part]) {
-        void *want = (void *)(at + part * DIRTY_PART), *placed = want;
-        int64_t start = -1;
-        int r = sceKernelAllocateDirectMemory(0, sceKernelGetDirectMemorySize(), DIRTY_PART, UNIT64K, PS5_KERNEL_DIRECT_TYPE_CPU, &start);
-        if (r == 0) {
-            r = sceKernelMapDirectMemory(&placed, DIRTY_PART, PS5_KERNEL_PROT_CPU_READ | PS5_KERNEL_PROT_CPU_WRITE, PS5_KERNEL_MAP_FIXED,
-                                         start, PS5_KERNEL_PAGE_SIZE);
-            if (r == 0 && placed != want) sceKernelMunmap(placed, DIRTY_PART), r = PS5_SHM_NO_PLACE;
-            if (r) sceKernelReleaseDirectMemory(start, DIRTY_PART);
-        }
-        if (r == 0) {
-            memset(want, 0, DIRTY_PART);   /* (direct memory comes back with what it held) */
-            __atomic_store_n(&dirty_part_backed[part], 1, __ATOMIC_RELEASE);
-            __atomic_add_fetch(&dirty_backed_parts, 1, __ATOMIC_RELAXED);
-        } else {
-            __atomic_add_fetch(&dirty_refused, 1, __ATOMIC_RELAXED);
-            ok = 0;
-        }
-    }
-    __atomic_store_n(&dirty_lock, 0, __ATOMIC_RELEASE);
-    return ok;
+    return dirty_part_back(a64_dirty, (a - at) / DIRTY_PART);
 }
+void hos_ps5_dirty_aside(void *at) { __atomic_store_n(&dirty_aside, (uint8_t *)at, __ATOMIC_RELEASE); }
 
 /* The table's memory in bytes: all of it (states 1 and 2), or the parts backed so far. *refused: parts no memory was found for. */
 uint64_t hos_ps5_dirty_bytes(uint64_t *refused) {

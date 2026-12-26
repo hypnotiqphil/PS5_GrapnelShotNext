@@ -11,8 +11,13 @@
    the hint itself, PS5_PayloadSDK platform/docs/PROBE.md "Virtual space"): the addresses are the same either way.
    HOOKSHOT_PS5_WINDOW=whole|pieces forces one way (the probe's), HOOKSHOT_PS5_WINDOW_PIECE_GB the pieces' size.
 
-   Backing. Each 64 KiB unit (direct memory's) is its own direct-memory allocation, mapped read-write at its place over the
-   reservation at its first commit and zeroed (direct memory comes back with what it held: PROBE.md). The window's
+   Backing. Each 64 KiB unit (direct memory's) is its own direct-memory allocation, zeroed (direct memory comes back with what
+   it held: PROBE.md) and mapped read-write at its place over the reservation at its first commit or touch. Zeroed first, at an
+   address of its GiB's own (25/12/2026, host/posix/ps5_zeroed.h; HOOKSHOT_PS5_ZERO_ASIDE=0: at its place, after the map, as
+   before): other threads reach a unit the moment it is mapped, and what one wrote into it before the zeroing was through was
+   gone. That ended the game at its start twice, and any two threads that came to new memory together could lose data so. Only
+   the units whole inside a range a commit asks for, never its first and last one, are zeroed at their place: nobody but the
+   caller has any business in them yet. The window's
    bookkeeping is ours, not the platform's ps5_vrange_commit, because a commit also runs inside the SIGSEGV handler (first
    touch, mkw_glue.c commit_on_touch), where the platform's commit could deadlock: it takes a pthread mutex and may calloc
    to grow its table (docs/ps5-port.md, risk M5). Here, as Wine's PS5 direct views do (ps5-forever-wine
@@ -127,6 +132,7 @@
    back and paid, and nothing of the game's depends on the SSD. Pins off (HOOKSHOT_PS5_GPU_PIN=0) turn it off. */
 #if defined(__PROSPERO__) || defined(HOOKSHOT_PS5_HOST_MODEL)
 #include "ps5.h"
+#include "ps5_zeroed.h"   /* (memory that reads zero from its first moment) */
 
 #include <ps5platform/kernel.h>
 #include <ps5platform/klog.h>
@@ -191,9 +197,10 @@ static int64_t zero_start = -1;
 /* per GiB: the units' direct-memory starts plus one (0: none), in direct memory mapped at meta_base + GiB * META_BYTES */
 static int64_t *meta[GIBS];
 static uint8_t *meta_base;
-/* a unit of address space per GiB, used under the GiB's lock: where the new memory of a unit behind the shared zeros is
-   zeroed before it is mapped over them (back_unit) */
+/* a unit of address space per GiB, used under the GiB's lock: where the new memory of a unit is zeroed before it is mapped at
+   its place (back_unit) */
 static uint8_t *scratch_base;
+static int zero_aside = 1;   /* HOOKSHOT_PS5_ZERO_ASIDE: 0 only a unit behind the shared zeros goes that way (before 25/12/2026) */
 static volatile int gib_lock[GIBS];
 /* the reclaim of zero units (the file's header): HOOKSHOT_PS5_ZERO_RECLAIM as read at the first pass (0 not asked yet, 1 on,
    -1 off (unset or 0), -2 turned itself off: the kernel refused a call), the passes started (a unit's notes count in them), and one
@@ -289,6 +296,7 @@ void (*hos_ps5_cold_writer_hook)(int step, const uint64_t *units, unsigned n);
 /* (ps5_early.c's and ps5_platform.c's, absent from the kernel model's link) */
 void hos_ps5_trail(const char *fmt, ...) __attribute__((weak));
 const char *hos_ps5_data_root(void) __attribute__((weak));
+void hos_ps5_dirty_aside(void *at) __attribute__((weak));
 
 static struct {
     uint64_t backed_units, peak_units, meta_bytes;
@@ -298,6 +306,7 @@ static struct {
     uint64_t decommit_units, rereserve_fallbacks;
     uint64_t pins, pinned_units, pin_backed_units, pin_failures, pinned_kept_units, pinned_kept_calls;
     uint64_t zero_units, zero_maps, zero_upgrades, zero_failures;
+    uint64_t aside_units, aside_failures;
     uint64_t reclaim_passes, reclaim_units, reclaim_rebacked, reclaim_flaps, reclaim_written, reclaim_foreign, reclaim_failures;
     /* cold units (the struct hos_ps5_cold in ps5.h says what each is) */
     uint64_t cold_parked, cold_spilled, cold_clean, cold_spilled_zero;
@@ -644,8 +653,9 @@ static int32_t cold_writable(uint64_t u) {
     return 0;
 }
 
-/* back unit u (its GiB's lock held) */
-static int32_t back_unit(uint64_t u) {
+/* back unit u (its GiB's lock held). own: the unit is whole inside a range a commit asked for, neither its first unit nor its
+   last: no other thread has any business in it yet, and its memory may be zeroed at its place */
+static int32_t back_unit(uint64_t u, int own) {
     if (bit(u)) return 0;
     /* (2026-11-12: a unit away gets its own bytes back, never fresh memory) */
     if (cold_away(u)) return cold_back(u, cnote(u), 1);
@@ -656,40 +666,29 @@ static int32_t back_unit(uint64_t u) {
     r = allocate(UNIT, &start);
     if (r) return r;
     void *at = (void *)(uintptr_t)(guest_lo + (u << UNIT_SHIFT)), *placed = at;
+    /* A unit behind the shared zeros can be read, and is: mapped at its place and zeroed there, its new memory showed what it
+       last held to a thread reading the unit at that moment, and the memset wiped a write that landed after the map (the reclaim
+       makes this the path of every unit written again: four threads writing beside it lost bytes that way in the host test,
+       2026-11-10). (25/12/2026) So it is with a unit nothing touched yet: its first access faults and waits for this lock, but
+       the accesses of the other threads fault only until the map, and its memset came after it. The memory is zeroed at an
+       address of this GiB's own first and mapped at its place after: the unit reads zeros from its first moment, and what is
+       written into it stays */
     uint8_t *const scratches = __atomic_load_n(&scratch_base, __ATOMIC_ACQUIRE);
-    const int readable = zero_bit(u) && scratches;
-    if (readable) {
-        /* (2026-11-10) A unit behind the shared zeros can be read, and is: mapped at its place and zeroed there, its new
-           memory showed what it last held to a thread reading the unit at that moment, and the memset wiped a write that
-           landed after the map (the reclaim makes this the path of every unit written again: four threads writing beside
-           it lost bytes that way in the host test). So its memory is zeroed at an address of this GiB's own first, as the
-           unit of zeros itself is made, and mapped over the zeros after: the unit reads zeros before and after, and takes
-           writes only once it does. (A unit nothing touched cannot be read before its map: an access faults and waits for
-           this lock. It still can during its memset, as it always could.) */
-        void *const scratch = scratches + (u / GIB_UNITS) * UNIT;
-        placed = scratch;
-        r = sceKernelMapDirectMemory(&placed, UNIT, PROT_RW, PS5_KERNEL_MAP_FIXED, start, PS5_KERNEL_PAGE_SIZE);
-        if (r == 0 && placed != scratch) sceKernelMunmap(placed, UNIT), r = PS5_SHM_NO_PLACE;
-        if (r) { sceKernelReleaseDirectMemory(start, UNIT); return r; }
-        memset(scratch, 0, UNIT);
-        placed = scratch;   /* (a reservation laid over it again, as unback_unit lays one: the address stays this GiB's) */
-        int32_t gone = sceKernelReserveVirtualRange(&placed, UNIT, PS5_KERNEL_MAP_FIXED, UNIT);
-        if (gone == 0 && placed != scratch) sceKernelMunmap(placed, UNIT), gone = PS5_SHM_NO_PLACE;
-        if (gone) {   /* (unmapped, then reserved again, as unback_unit falls back) */
-            ADD(rereserve_fallbacks, 1);
-            placed = scratch;
-            gone = sceKernelMunmap(scratch, UNIT);
-            if (gone == 0) gone = sceKernelReserveVirtualRange(&placed, UNIT, PS5_KERNEL_MAP_FIXED, UNIT);
-            if (gone == 0 && placed != scratch) sceKernelMunmap(placed, UNIT), gone = PS5_SHM_NO_PLACE;
+    int zeroed_aside = 0;
+    if (scratches && (zero_bit(u) || (zero_aside && !own))) {
+        struct ps5_aside o;
+        if (ps5_zero_aside(scratches + (u / GIB_UNITS) * UNIT, UNIT, start, &o) == 0) {
+            zeroed_aside = 1;
+            ADD(aside_units, 1);
+            if (o.again) ADD(rereserve_fallbacks, 1);
             /* (the address may no longer be this GiB's to map over: units are zeroed at their place from here on) */
-            if (gone) __atomic_store_n(&scratch_base, NULL, __ATOMIC_RELEASE);
-        }
-        placed = at;
+            if (o.lost) __atomic_store_n(&scratch_base, NULL, __ATOMIC_RELEASE);
+        } else ADD(aside_failures, 1);   /* (refused: at its place, as before; the map below says whether the kernel maps at all) */
     }
     r = sceKernelMapDirectMemory(&placed, UNIT, PROT_RW, PS5_KERNEL_MAP_FIXED, start, PS5_KERNEL_PAGE_SIZE);
     if (r == 0 && placed != at) sceKernelMunmap(placed, UNIT), r = PS5_SHM_NO_PLACE;   /* (the reservation is still there) */
     if (r) { sceKernelReleaseDirectMemory(start, UNIT); return r; }
-    if (!readable) memset(at, 0, UNIT);
+    if (!zeroed_aside) memset(at, 0, UNIT);
     table[u % GIB_UNITS] = start + 1;
     set_bit(u, 1);
     if (zero_bit(u)) {   /* (the mapping of its own replaced the shared zeros') */
@@ -786,10 +785,10 @@ static int32_t back_units(uint64_t lo, uint64_t hi, uint64_t *done, int around) 
             if (bit(u)) continue;
             if (around && zero_bit(u) && meta[g] && note_of(u)->reclaimed) continue;
             if (cold_away(u)) {   /* (2026-11-12: away, its own bytes back for its own access; the rest of a block leaves it) */
-                if (!around && (r = back_unit(u)) != 0) break;
+                if (!around && (r = back_unit(u, 0)) != 0) break;
                 continue;
             }
-            if ((r = back_unit(u)) != 0) break;
+            if ((r = back_unit(u, 0)) != 0) break;
             n++;
         }
         unlock_gib(g);
@@ -824,6 +823,14 @@ uint64_t hos_ps5_guest_settings(void) {
     if (kb >= 64 && kb <= 65536 && !(kb & (kb - 1))) fault_bytes = kb << 10;
     if (zero_mode == 0) {   /* (the unit of zeros read faults map: made here, once the settings are read) */
         int mode = -1;
+        zero_aside = env_u64("HOOKSHOT_PS5_ZERO_ASIDE", 1) != 0;
+        /* (where back_unit zeroes a unit's new memory: a unit of address space per GiB, and after them what a part of the
+           write-watch table needs for the same. Refused: zeroed at its place, as before) */
+        void *m = NULL;
+        if (guest_hi && !scratch_base && ps5_vrange_reserve((size_t)(GIBS * UNIT) + HOS_PS5_DIRTY_PART, NULL, UNIT, &m) == 0) {
+            __atomic_store_n(&scratch_base, (uint8_t *)m, __ATOMIC_RELEASE);
+            if (zero_aside && hos_ps5_dirty_aside) hos_ps5_dirty_aside((uint8_t *)m + GIBS * UNIT);
+        }
         if (env_u64("HOOKSHOT_PS5_ZERO_READS", 1) && guest_hi) {
             int64_t start = -1;
             void *at = NULL;
@@ -832,11 +839,6 @@ uint64_t hos_ps5_guest_settings(void) {
                     memset(at, 0, UNIT);
                     sceKernelMunmap(at, UNIT);
                     zero_start = start;
-                    /* (where back_unit zeroes the new memory of a unit behind these zeros: a unit of address space per GiB.
-                       Refused: zeroed at its place, as before) */
-                    void *m = NULL;
-                    if (!scratch_base && ps5_vrange_reserve((size_t)(GIBS * UNIT), NULL, UNIT, &m) == 0)
-                        __atomic_store_n(&scratch_base, (uint8_t *)m, __ATOMIC_RELEASE);
                     mode = 1;
                 } else sceKernelReleaseDirectMemory(start, UNIT);
             }
@@ -927,7 +929,7 @@ int hos_ps5_guest_commit(void *p, size_t n) {
             struct cold_note *const cn = cnote(u);
             if (cn && (r = cold_writable(u)) != 0) break;
             if (!bit(u)) {
-                if ((r = back_unit(u)) != 0) break;
+                if ((r = back_unit(u, u != lo && u + 1 != hi)) != 0) break;
                 done++;
             }
             if (cn && before(cn->hold, hold)) cn->hold = hold;
@@ -968,7 +970,7 @@ int hos_ps5_guest_pin(void *p, size_t n) {
                and the cold thread never parks a pinned one: both under this lock) */
             if (cnote(u) && (r = cold_writable(u)) != 0) break;
             if (!bit(u)) {
-                if ((r = back_unit(u)) != 0) break;
+                if ((r = back_unit(u, 0)) != 0) break;   /* (the game may be writing into the range) */
                 fresh++;
             }
             if (pin && !pin_bit(u)) {
@@ -1470,6 +1472,8 @@ void hos_ps5_guest_stats(struct hos_ps5_guest_stats *s) {
     s->zero_mode = __atomic_load_n(&zero_mode, __ATOMIC_RELAXED);
     s->zero_bytes = __atomic_load_n(&st.zero_units, __ATOMIC_RELAXED) << UNIT_SHIFT;
     s->zero_maps = st.zero_maps, s->zero_upgrades = st.zero_upgrades, s->zero_failures = st.zero_failures;
+    s->zero_aside = zero_aside && __atomic_load_n(&scratch_base, __ATOMIC_RELAXED) != NULL;
+    s->aside_units = st.aside_units, s->aside_failures = st.aside_failures;
     s->reclaim_mode = __atomic_load_n(&reclaim_mode, __ATOMIC_RELAXED);
     s->reclaim_passes = st.reclaim_passes, s->reclaim_units = st.reclaim_units, s->reclaim_rebacked = st.reclaim_rebacked;
     s->reclaim_flaps = st.reclaim_flaps, s->reclaim_written = st.reclaim_written, s->reclaim_foreign = st.reclaim_foreign;
