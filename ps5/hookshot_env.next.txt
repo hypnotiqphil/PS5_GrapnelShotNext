@@ -35,8 +35,6 @@ RADV_PS5_SYNC_CS=1
 RX_VK_BATCH_MAX=1
 RADV_PS5_LATE_ALLOC=off
 RX_VK_GPU_HANG_SEC=3
-# (the driver's own way of submitting: with the title's thread for it, far-off things flickered, 23/12/2026)
-HOOKSHOT_PS5_SUBMIT_THREAD=0
 # (must stay 0: 1 draws characters' heads and leaves as garbage)
 RX_VK_INDEX_FIRST=0
 
