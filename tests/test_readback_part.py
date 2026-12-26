@@ -26,11 +26,14 @@ python -I -B tests/test_readback_part.py [--cxx g++]
 import argparse
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # (tests/srccut.py: python -I leaves this folder off the path)
+from srccut import NOTHING_HELD   # noqa: E402
 
 
 def block(text, marker):
@@ -85,9 +88,8 @@ std::mutex rec_map_mu;
 std::map<uint64_t, uint64_t> value_rec, part_rec;
 std::condition_variable rec_map_cv;
 std::vector<uint64_t> rec_open_values;
-static void note(Recording& r, uint64_t seq) {
-    /* BOOKKEEPING */
-}
+/* BOOKKEEPING */
+static void note(Recording& r, uint64_t seq) { rec_map_put(rec_open_values, r.value, r.part, seq); }
 static bool per_queue_fences_off() { return false; }
 static uint64_t waited_seq;   // (the recording the last wait was for; 0: none)
 static void wait_rec_seq(uint64_t seq, uint64_t, int* ok) { waited_seq = seq, *ok = 1; }
@@ -136,13 +138,15 @@ static uint64_t readback(uint64_t guest, uint64_t size) {
     const uint64_t v = memory_writeback_value(guest, size, nullptr, &part, &whole);
     const uint64_t f0 = fence_handed, gpu = guest;
     RbDiag rbd;
+    const bool reads_wait = false;   // (blink_watch.h's test mode)
     /* CHOICE */
     (void)w;
     return waited_seq;
 }
 
 // ---- the look at the stopped queues ----
-struct QueueRun { bool waiting = false; const uint8_t* p = nullptr; };
+struct QueueRun { bool waiting = false; const uint8_t* p = nullptr; bool paused = false; uint64_t value = 0; };
+static struct { bool paused = false; } ra;   // (record_ahead.h: nothing is recorded ahead here)
 std::map<uint64_t, QueueRun> qruns;
 std::atomic<int> blocked_n{0};
 /* COUNTERS */
@@ -316,9 +320,9 @@ def main():
     replay = (a.source / "gpu/vk/vk_replay.cpp").read_text(encoding="utf-8")
     pages = memory[memory.index("std::mutex wb_pages_mu;"):memory.index("uint64_t memory_writeback_value(")]
     pages += block(memory, "uint64_t memory_writeback_value(")
-    submit = replay[replay.index("void submit_recording("):]
-    bookkeeping = between(submit, "std::lock_guard mk(rec_map_mu);", "while (part_rec.size() > 8192) part_rec.erase(part_rec.begin());")
-    assert len(bookkeeping) < 3000, "the bookkeeping must be in submit_recording's rec_timeline block"
+    bookkeeping = block(replay, "void rec_map_put(")
+    assert "while (part_rec.size() > 8192) part_rec.erase(part_rec.begin());" in bookkeeping, "a recording's bookkeeping is no longer rec_map_put's"
+    assert "rec_map_put(rec_open_values, r.value, r.part, seq);" in replay, "a recording's end no longer keeps its place on the recordings' timeline"
     # Match the definition, not the forward declaration used by vk_timeline_wait.
     waits = block(replay, "bool wait_recorded(uint64_t f, uint64_t timeout_ns, int* ok) {") + "\n" + block(replay, "bool wait_recorded_part(")
     inv = replay[replay.index("void invalidate(uint64_t gpu, uint64_t size) {"):]
@@ -371,7 +375,7 @@ def main():
     signal = block(replay, "void event_signal_queued(")
     assert signal.index("ev_cpu_pending.emplace_back") < signal.index("ev_cpu_signals.fetch_add"), \
         "a CPU signal must be counted after it is in the pending list (schedule's count comes before its tests)"
-    fixture = (FIXTURE.replace("/* PAGES */", pages).replace("/* BOOKKEEPING */", bookkeeping).replace("/* WAITS */", waits)
+    fixture = (FIXTURE.replace("/* PAGES */", NOTHING_HELD + pages).replace("/* BOOKKEEPING */", bookkeeping).replace("/* WAITS */", waits)
                .replace("/* CHOICE */", choice).replace("/* COUNTERS */", counters)
                .replace("/* SCHEDULE */", block(replay, "void schedule() {"))
                .replace("/* SETTLE */", block(replay, "bool sync_settle_met() {"))
