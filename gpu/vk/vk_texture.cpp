@@ -6791,6 +6791,7 @@ struct TraceTimer {
 };
 bool readback_submit_wait() {
     const TraceTimer timed{st_readback_wait_ns};
+    replay_ahead_first();   // (the images as the recording left them)
     VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};   // (the copies' writes, for the host)
     b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;

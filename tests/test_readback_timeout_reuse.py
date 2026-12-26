@@ -175,6 +175,7 @@ template <class Set> static void rendered_forget(const Set& gone) {
 namespace {
 /* DEAD */
 std::deque<Dead> dead;
+static void replay_ahead_first() {}   // (record_ahead.h: nothing is held here)
 /* READBACK */
 /* FLUSH */
 // (the write-back's halves: a copy recorded, and the texels put into memory once the copy completed)

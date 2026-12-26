@@ -25,9 +25,10 @@ struct Recording { uint64_t value = 0; };
 std::mutex rec_map_mu;
 std::map<uint64_t, uint64_t> value_rec;
 std::vector<uint64_t> rec_open_values;
-static void note(Recording& r, uint64_t seq) {
+static void put(std::vector<uint64_t>& open, uint64_t value, uint64_t seq) {
     /* BOOKKEEPING */
 }
+static void note(Recording& r, uint64_t seq) { put(rec_open_values, r.value, seq); }
 static int failures;
 static void expect(uint64_t value, uint64_t seq, const char* what) {
     auto it = value_rec.find(value);
@@ -71,11 +72,11 @@ def main():
     p.add_argument("--cxx", default="g++")
     a = p.parse_args()
     source = (a.source / "gpu/vk/vk_replay.cpp").read_text(encoding="utf-8")
-    submit = source[source.index("void submit_recording("):]
+    submit = source[source.index("void rec_map_put("):]
     start = submit.index("std::lock_guard mk(rec_map_mu);")
-    end_marker = "rec_open_values.clear();"
+    end_marker = "open.clear();"
     end = submit.index(end_marker, start) + len(end_marker)
-    assert end < submit.index("si.signalSemaphoreInfoCount"), "the bookkeeping must be in submit_recording's rec_timeline block"
+    assert end < submit.index("\n}\n"), "the bookkeeping must be in rec_map_put"
     fixture = FIXTURE.replace("/* BOOKKEEPING */", submit[start:end])
     with tempfile.TemporaryDirectory(prefix="value-rec-") as temp:
         src = Path(temp) / "value_rec.cpp"

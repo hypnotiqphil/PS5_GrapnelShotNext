@@ -22,6 +22,7 @@
 #endif
 #include "device_policy.h"
 #include "gpu_choice.h"
+#include "record_ahead.h"   // (ps5: RX_VK_RECORD_AHEAD, the memory_ahead_ functions below)
 
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 #include <intrin.h>
@@ -95,6 +96,7 @@ void new_refused();                       // (vk_main.cpp: the renderer's new_ha
 void new_refuse_test(int64_t presents);   // (vk_main.cpp: HOS_TEST_ALLOC_REFUSE's allocation, at the replay's present)
 void queue_flush_locked();   // (vk_replay.cpp, batch_submits: held submits out; dev.present_mu held)
 void queue_flush();          // (the same, taking dev.present_mu)
+void replay_ahead_first();   // (ps5, record_ahead.h, replay_mu held: what is recorded ahead goes to the GPU before a submit of the renderer's own beside the parts)
 bool replay_flush_upload(VkCommandBuffer& cur);   // (vk_replay.cpp: submits the recording's upload command buffer chunk and advances cur)
 void replay_upload_begin();                       // (vk_replay.cpp: lazily begins the recording's upload command buffer before its first command)
 int part_adaptive_mode();                         // (vk_main.cpp, RX_VK_PART_ADAPTIVE: 0 off, 1 on, 2 check; HOS_AB-wired)
@@ -363,6 +365,15 @@ void cpu_words_fast_close();                             // (vk_memory.cpp: RX_V
 // write made in pieces, host->gpu_write and then guest_cpu_wrote over the whole range), so that the write-back diff's shadows
 // hear of it before this submission's write-back (vk_memory.cpp, "the write-back's diff"). tests/test_wb_diff_cpu_writes.py
 int guest_cpu_write(uint64_t gpu, const void* src, uint64_t n);
+// ---- (ps5, record_ahead.h) the replay's reads, CPU writes and marks of guest memory while its work is held (vk_replay.cpp: replay_mu held) ----
+struct HeldCounts { int64_t reads = 0, reads_apart = 0, reads_left_out = 0, writes = 0, late = 0; };
+void memory_ahead_want(bool on);   // (the calling thread is the one that records ahead)
+void memory_ahead_begin();         // (from here on they are the held work's)
+/// The held work goes to the GPU after this: its writes made. signalled: before that, its reads of pages the GPU still wrote then (all: every read) looked at
+void memory_ahead_end(bool signalled, bool all);
+void memory_ahead_marks();         // (the marks of what the GPU will write)
+void memory_ahead_look(record_ahead::Reads::Found& f);   // (the reads against the signal's capture, the one last taken)
+void memory_ahead_forget(HeldCounts& c);
 void guest_cpu_wrote(uint64_t gpu, uint64_t n);
 void memory_table_begin();                         // (longshot: a recording's page table changes held back for its upload commands)
 bool memory_table_flush();
@@ -433,10 +444,12 @@ void memory_stats(int64_t* mirrors, uint64_t* mirror_mb, int64_t* sync_bytes, in
 void memory_collect_written();
 /// RX_VK_CAPTURE (on with the mirrors; =0 off): at a submit, on the submitting thread, the pages the CPU wrote since the
 /// last one, and a copy of them as they are then; the replay stamps them and fills the mirrors from that copy
-void memory_capture_submit();
+/// signal: at the CPU's signal the work handed over waits for (vk_replay.cpp event_signal_queued)
+void memory_capture_submit(bool signal = false);
 void memory_capture_buffers_log();   // (longshot, RX_VK_CAP_READY: every 600 presents, the render thread)
 /// The replay of the next submit: its capture (false: none, the pages are collected now as before)
-bool memory_take_capture(uint64_t value, uint64_t completed);
+/// ahead: its late pages come again with the signal's capture, and are not waited for (record_ahead.h)
+bool memory_take_capture(uint64_t value, uint64_t completed, bool ahead = false);
 int64_t memory_late_wait_ns();   // (longshot: RX_VK_FRAME_TRACE's late_wait_ms)
 void take_shown_samples(double& sum_ms, int64_t& count);   // (present-to-shown confirmations since the last summary)
 bool memory_capture_now(uint64_t value, uint64_t completed);   // (longshot: made and taken at once)
@@ -468,7 +481,10 @@ void memory_note_texture_upload(uint64_t guest, uint64_t size);
 bool memory_has_shadow(uint64_t guest, uint64_t n);
 /// A read of guest memory by the replay as the submission being recorded had it: the pages a kept capture holds from
 /// there (the game writes several submits ahead of the replay), the rest from guest memory. False when unreadable
-bool memory_read_as_submitted(uint64_t gpu, void* dst, uint64_t n);
+/// kind: what for, record_ahead::Kind (0, Search: a small buffer searched for pointers; 1, Exact)
+bool memory_read_as_submitted(uint64_t gpu, void* dst, uint64_t n, int kind = 0);
+/// host->gpu_read for the replay: guest memory as it is now, with what held work wrote there (record_ahead.h)
+int memory_live_read(uint64_t gpu, void* dst, uint64_t n);
 struct SubmittedRead { uint64_t gpu; void* dst; uint64_t n; };
 void memory_read_as_submitted_many(const SubmittedRead* reads, size_t count);   // (pools_mu once for all of them)
 bool pools_mirrored();   // (vk_memory.cpp mirror_on: the buffer pools have VRAM mirrors)

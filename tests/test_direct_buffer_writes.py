@@ -5,7 +5,10 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # (tests/srccut.py: python -I leaves this folder off the path)
+from srccut import NOTHING_HELD   # noqa: E402
 
 # (env_on, the switches' rule, before the code cut out of the sources: gpu/vk/compat/longshot_env.h)
 ENV_ON_H = str(Path(__file__).resolve().parents[1] / "gpu" / "vk" / "compat" / "longshot_env.h")
@@ -69,7 +72,7 @@ def main():
                             block(source, "bool span_memo_hit("), block(source, "void span_memo_store(")]
     else:
         span_memo_blocks = []
-    actual = "\n\n".join([marks, pages, block(source, "void wb_pages_note("), wb_ever_fn, block(source, "uint64_t memory_writeback_value("),
+    actual = "\n\n".join([marks, NOTHING_HELD, pages, block(source, "void wb_pages_note("), wb_ever_fn, block(source, "uint64_t memory_writeback_value("),
         block(source, "inline uint64_t calc_bind_stamp(") if "inline uint64_t calc_bind_stamp(" in source else "",
         block(source, "uint64_t gpu_bind_stamp("), block(source, "uint32_t bind_slot("), block(source, "bool bind_memo_hit("),
         block(source, "struct BindMemo {", True), "thread_local BindMemo bind_memo[256];", *span_memo_blocks, direct_note,

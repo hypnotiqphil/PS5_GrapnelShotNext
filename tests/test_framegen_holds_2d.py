@@ -184,7 +184,8 @@ namespace reshade { static std::atomic<bool> depth_requested{false}; }
 
 static float g_cam_ubo[0x230 / 4]{};
 static bool g_cam_ubo_ok = false;
-static bool memory_read_as_submitted(uint64_t addr, void* dst, size_t n) {
+namespace record_ahead { enum Kind : unsigned char { Search = 0, Exact = 1 }; }
+static bool memory_read_as_submitted(uint64_t addr, void* dst, size_t n, int = 0) {
     if (!addr || !g_cam_ubo_ok || n > sizeof g_cam_ubo) return false;
     std::memcpy(dst, g_cam_ubo, n);
     return true;

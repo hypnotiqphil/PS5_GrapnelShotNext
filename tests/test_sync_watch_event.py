@@ -134,7 +134,9 @@ struct Job {
 };
 std::mutex submit_order_mu;
 bool bh_signal_meets(uint64_t, uint32_t) { return false; }
-void memory_capture_submit() {}
+void memory_capture_submit(bool = false) {}
+std::atomic<uint64_t> ra_signaller{0};   // (record_ahead.h: no render thread here, nothing recorded ahead)
+struct { bool taken = false, paused = false; } ra;
 uint64_t memory_check_capture_seq() { return 0; }
 std::atomic<uint64_t> q_values{0};
 struct { std::atomic<int64_t> sig_caps{0}; } bh_st;

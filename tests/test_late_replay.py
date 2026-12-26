@@ -116,7 +116,7 @@ def check_source():
           "return late_landed_by_part(pg, c.late_done, c.late_reached) ? c.late_done : wb_pages.get(pg);",
           "return in_place ? 0 : wb_direct.get(pg); });",
           "if (newest > c.late_value) c.late_value = newest;"])
-    take = block(memory, "bool memory_take_capture(uint64_t value, uint64_t completed) {")
+    take = block(memory, "bool memory_take_capture(uint64_t value, uint64_t completed, bool ahead) {")
     need("vk_memory.cpp: memory_take_capture()", take, ["if (c) capture_late_at_replay(*c);"])
     if not take.index("captures.pop_front();") < take.index("capture_late_at_replay(*c);") < take.index("take_capture(std::move(c)"):
         raise SystemExit("FAIL: vk_memory.cpp: memory_take_capture() does not complete the late pages between the queue and the take")
@@ -125,7 +125,7 @@ def check_source():
     need("vk_memory.cpp: late_fix_build()", build,
          ["c.late_done + 1 >= sb->second.since", "Dp = c.late_done, merged[i] = 1;", "if (copied[i] && !merged[i])",
           "(uint32_t)((end - a) / 4), (uint32_t)Dp});"])
-    need("vk_memory.cpp: capture_make()", block(memory, "std::unique_ptr<Capture> capture_make() {"), ["c->late_new.clear();"])
+    need("vk_memory.cpp: capture_make()", block(memory, "std::unique_ptr<Capture> capture_make(bool signal) {"), ["c->late_new.clear();"])
     need("vk_memory.cpp: late_at_replay_on()", block(memory, "bool late_at_replay_on() {"), ['getenv("RX_VK_LATE_AT_REPLAY")'])
 
 

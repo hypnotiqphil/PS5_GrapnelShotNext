@@ -43,7 +43,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # (python -I leaves the check's own folder off the path)
-from srccut import block, between   # noqa: E402
+from srccut import NOTHING_HELD, block, between   # noqa: E402
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 
@@ -195,7 +195,7 @@ def order(where, text, first, then):
 
 
 def check_source(memory, replay, switches):
-    make = block(memory, "std::unique_ptr<Capture> capture_make() {", where="vk_memory.cpp")
+    make = block(memory, "std::unique_ptr<Capture> capture_make(bool signal) {", where="vk_memory.cpp")
     read = "c->late_reached = late_by_part_on() ? vk_parts_reached() : 0;"
     need("vk_memory.cpp: capture_make()", make,
          [read, "if (pv > done && !late_landed_by_part(pages[i], done, c->late_reached)) {", "c->late_done = 0, c->late_reached = 0;"])
@@ -233,6 +233,11 @@ def check_source(memory, replay, switches):
             continue
         if "mem_rec_value, part);" in line or line.rstrip().endswith(", 0);"):
             continue
+        # (record_ahead.h: the notes of parts held for the game's signal, kept by wb_pages_note itself and given in their order once those parts are submitted)
+        if line.strip() == "for (const HeldMark& m : held_mem.marks) wb_pages_note(m.lo, m.hi, m.value, m.part);":
+            let_go = block(replay, "void ra_let_go(bool signalled) {", where="vk_replay.cpp")
+            order("vk_replay.cpp: ra_let_go() submits the held parts before their notes are given", let_go, "part_queue(s)", "memory_ahead_marks()")
+            continue
         raise SystemExit("FAIL: vk_memory.cpp:%d: a write-back noted with a part somewhere else than memory_end_submission: %s"
                          % (memory.count("\n", 0, mt.start()) + 1, line.strip()))
     need("switches.def", switches, ["SW(RX_VK_LATE_BY_PART, kill, bool,"])
@@ -260,7 +265,7 @@ def main():
                .replace("@PARTS@", block(replay, "uint64_t vk_parts_reached() {", where="vk_replay.cpp")
                         + block(replay, "uint64_t vk_part_seq(uint64_t part) {", where="vk_replay.cpp"))
                .replace("@WBPAGES@", m("struct WbPages {"))
-               .replace("@WBNOTE@", between(memory, "bool wb_spans_on() {", "void wb_pages_note(uint64_t guest_lo, uint64_t guest_hi, uint64_t value, uint64_t part) {")
+               .replace("@WBNOTE@", NOTHING_HELD + between(memory, "bool wb_spans_on() {", "void wb_pages_note(uint64_t guest_lo, uint64_t guest_hi, uint64_t value, uint64_t part) {")
                         + m("void wb_pages_note(uint64_t guest_lo, uint64_t guest_hi, uint64_t value, uint64_t part) {"))
                .replace("@CAPTURE@", m("struct Capture {"))
                .replace("@BYPART@", m("bool late_by_part_on() {") + m("bool late_landed_by_part(uint64_t page, uint64_t done, uint64_t reached) {"))

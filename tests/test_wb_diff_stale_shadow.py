@@ -17,7 +17,7 @@ import subprocess
 import tempfile
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # (tests/srccut.py: python -I leaves this folder off the path)
-from srccut import block   # noqa: E402
+from srccut import NOTHING_HELD, block   # noqa: E402
 
 RUN_ALL_ARGS = ["--cxx", "g++"]
 
@@ -103,7 +103,7 @@ bool shadow_forgotten_all = false;             // (and whether its lists overflo
 int64_t st_wbd_known_game = 0, st_wbd_known_collected = 0, st_wbd_known_replay = 0;
 void shadow_written_to(std::vector<uint32_t>& list, const uint32_t* pages, int64_t n);
 void guest_cpu_wrote(uint64_t gpu, uint64_t n);
-''' + helper + r'''
+''' + NOTHING_HELD + helper + r'''
 // A write-back of a run of the pool (offset and bytes, whole words), as memory_end_submission records it: the pages the
 // shadow does not know from guest memory first, then the pass. diff false: the whole copy
 int64_t filled = 0, written = 0;

@@ -60,7 +60,7 @@ def main():
         if needle not in replay:
             raise SystemExit("vk_replay.cpp: the frame trace no longer has: " + needle)
     mem = (ROOT / "gpu/vk/vk_memory.cpp").read_text(encoding="utf-8")
-    take = block(mem, "bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed)")
+    take = block(mem, "bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed, bool ahead = false)")
     # (the counter is fed by the wait itself, after it)
     if not take.index("vk_timeline_wait(wait);") < take.index("st_late_wait_ns.fetch_add("):
         raise SystemExit("vk_memory.cpp: take_capture() does not time its wait for the GPU into st_late_wait_ns")

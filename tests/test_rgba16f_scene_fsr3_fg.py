@@ -110,7 +110,8 @@ bool fsr3_wanted(){return false;}
 namespace fsr3fi {unsigned frames_wanted(){return fg;}}
 uint64_t texture_frame_no(){return frame;}
 uint64_t texture_destroy_generation(){return 1;}
-bool memory_read_as_submitted(uint64_t,float* c,size_t n){
+namespace record_ahead {enum Kind:int {Search,Exact};}
+bool memory_read_as_submitted(uint64_t,float* c,size_t n,int=0){
  memset(c,0,n);c[0x120/4]=1280;c[0x124/4]=720;c[0xa8/4]=-1;return true;
 }
 template<class...T>void logf(T...){}

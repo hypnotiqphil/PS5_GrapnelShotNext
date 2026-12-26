@@ -290,6 +290,13 @@ frame k.
 So a frame is a ring: `G(k-1)` releases the frame wait, the signal follows, the render thread records frame k, and the
 GPU runs it until `G(k)`. Nothing of frame k can be recorded before `S(k)`, and `S(k)` follows the frame wait.
 
+On the PS5 (`RX_VK_RECORD_AHEAD`, `gpu/vk/record_ahead.h`; `=0`: as above) the render thread goes past that wait in
+scenes: it records frame k while the game still waits for `G(k-1)`, and holds what it records. At `S(k)` all of it goes to
+the GPU at once, in order; the rest of the frame follows as it is recorded. So the GPU still starts nothing before `S(k)`
+and reads the game's memory when it always did. What the recording itself read of that memory is compared at the signal,
+its own writes there and the marks of the GPU's are kept until then, and a game's thread that needs the renderer has the
+held work go first. It needs the render thread and buffers without VRAM mirrors.
+
 ### The waits
 
 | Wait | Where | Why |

@@ -1077,7 +1077,7 @@ void temporal_note_scene_draw(const Texture* color0, uint32_t width, uint32_t he
                          (uint64_t)width * height <= (uint64_t)s.world_cam.width * s.world_cam.height);
     if (sharpen_only && !world) return;
     float c[0x230 / 4];
-    if (!memory_read_as_submitted(camera, c, sizeof c)) return;
+    if (!memory_read_as_submitted(camera, c, sizeof c, record_ahead::Exact)) return;
     // (the target's size at 0x120; the projection at 0x70, its w row (0, 0, -1, 0) at 0xa0)
     if (c[0x120 / 4] != (float)width || c[0x124 / 4] != (float)height || c[0xa0 / 4] != 0.0f || c[0xa4 / 4] != 0.0f ||
         c[0xa8 / 4] != -1.0f || c[0xac / 4] != 0.0f)

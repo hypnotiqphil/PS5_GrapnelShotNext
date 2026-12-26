@@ -218,3 +218,15 @@ def between(text, start, end, where=None, unique=True):
     if stop < 0:
         raise CutError("srccut: %r does not follow %r in %s" % (end, start, _where(where, text)))
     return text[at:stop]
+
+
+# (ps5, gpu/vk/record_ahead.h) What vk_memory.cpp's functions ask about work held for the game's signal, for a check that compiles them by themselves: nothing
+# is held, so each does what it did without RX_VK_RECORD_AHEAD. With it: tests/test_record_ahead.py
+NOTHING_HELD = """
+namespace record_ahead { enum Kind : unsigned char { Search = 0, Exact = 1 }; }
+struct HeldMark { uint64_t lo, hi, value, part; };
+[[maybe_unused]] inline bool held_now() { return false; }
+[[maybe_unused]] inline void held_mark(const HeldMark&) {}
+[[maybe_unused]] inline void held_read(uint64_t, void*, uint64_t, int, bool = false) {}
+[[maybe_unused]] inline bool held_write(uint64_t, const void*, uint64_t) { return false; }
+"""

@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from srccut import block
+from srccut import NOTHING_HELD, block
 
 ROOT = Path(__file__).resolve().parents[1]
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
@@ -78,6 +78,8 @@ struct SubmittedRead { uint64_t gpu; void* dst; uint64_t n; };
     if "int64_t mapped_submitted_read_locked(" in source:
         funcs.insert(1, "int64_t mapped_submitted_read_locked(")
     funcs.append("uint64_t memory_page_stamp(")
+    # (kind: what a read is for, record_ahead.h; the declaration in vk_internal.h has 0, a search)
+    fixture += NOTHING_HELD + "bool memory_read_as_submitted(uint64_t gpu, void* dst, uint64_t n, int kind = 0);\n"
     fixture += "\n".join(block(source, f) for f in funcs)
     fixture += r"""
 int main() {

@@ -1280,6 +1280,62 @@ struct PartSubmit {
     bool uploads, signal_value, upload_begun;
 };
 void post_part_submit(const PartSubmit& s);   // (below)
+/// A recording's number where the threads that wait for it look (value_rec, part_rec): submit_recording says when
+void rec_map_put(std::vector<uint64_t>& open, uint64_t value, uint64_t part, uint64_t seq) {
+    std::lock_guard mk(rec_map_mu);
+    // (a submission is recorded in parts (maybe_split), each part's recording with the
+    // submission's value: the value's recording is its last part's, the latest seq. emplace kept the first part's,
+    // and a wait for the submission's fence (wait, the readback wait) would come back once its first part was done:
+    // the game would write the next frame's uniforms, vertices and its exposure meter over memory the later parts still
+    // read (with no VRAM mirror, an iGPU: guest memory read in place): flashes and garbage)
+    const auto finished_in = [&](uint64_t v) {
+        auto it = value_rec.find(v);
+        if (it == value_rec.end()) value_rec.emplace(v, seq);
+        else if (it->second < seq) it->second = seq;
+    };
+    for (uint64_t v : open) finished_in(v);
+    if (value) finished_in(value);
+    open.clear();
+    while (value_rec.size() > 8192) value_rec.erase(value_rec.begin());
+    if (part) part_rec.emplace_hint(part_rec.end(), part, seq);
+    while (part_rec.size() > 8192) part_rec.erase(part_rec.begin());
+    rec_map_cv.notify_all();
+}
+// ---- (ps5, record_ahead.h has the why) a frame's work recorded ahead of the CPU's signal it waits for, and held until then ----
+struct HeldPart {
+    PartSubmit s;
+    std::vector<uint64_t> values;   // (the submissions finished in it: rec_open_values)
+};
+struct {
+    bool on = false;                // (replay_mu) what is recorded now is held
+    int n = 0;                      // (replay_mu) so many parts are
+    HeldPart parts[record_ahead::kMostHeld];
+    uint64_t pushed = 0;            // (replay_mu: `pushed`, once they are let go)
+    // (the render thread's own)
+    bool taken = false;             // (a queue went on past its wait for `event`, which the CPU has not signalled yet)
+    nvn_p_wait_event event{};
+    bool paused = false;            // (the recording stopped for a job, not at a wait: replay())
+    bool take_ahead = false;        // (the late pages of a submit's capture are left to the signal's)
+    int64_t draws = 0, draws0 = 0;  // (of the last frame; the count as this one was begun)
+    int64_t frame = 0;
+    int subs = 0, subs_was = 0;     // (this frame's submits so far, and the last one's)
+    record_ahead::Pause pause;
+} ra;
+record_ahead::Trust ra_trust;
+thread_local bool ra_thread = false;   // (this is the render thread)
+std::atomic<bool> ra_held{false};   // (ra.on, for the threads that do not hold replay_mu)
+std::atomic<int> ra_askers{0};      // (the game's threads that want the renderer: ahead_lock)
+std::atomic<uint64_t> ra_signaller{0};   // (the thread the signals come from)
+std::mutex ra_mu;
+std::condition_variable ra_cv;      // (what was held went)
+struct {   // (the log's, every 600 presents: ra_log)
+    std::atomic<int64_t> frames, parts, draws, steps, pauses, ns, go_ns, late_ns, late_max, asked, unsignalled, looked, exact, pools, searches, unsure, wrong;
+} ra_st;
+HeldCounts ra_mem;   // (replay_mu)
+bool ra_enough();     // (below, with the render thread's jobs)
+void ra_hold(const PartSubmit& s);
+void ra_let_go(bool signalled);
+void ra_give_up();
 void submit_recording(Recording& r, bool signal_value = true, uint64_t signal_at = 0) {
 #ifdef TRACY_ENABLE
     HT_SCOPE("submit_recording");
@@ -1331,39 +1387,23 @@ void submit_recording(Recording& r, bool signal_value = true, uint64_t signal_at
     // waits for it flushes first (wait_rec_seq), and one found before it was in the list had nothing to flush and waited
     // for a signal still held, until something else sent the batch (also before the flushes looked at pend_held: found
     // by mooki000 there)
-    const auto map_recording = [&] {
-        std::lock_guard mk(rec_map_mu);
-        // (a submission is recorded in parts (maybe_split), each part's recording with the
-        // submission's value: the value's recording is its last part's, the latest seq. emplace kept the first part's,
-        // and a wait for the submission's fence (wait, the readback wait) would come back once its first part was done:
-        // the game would write the next frame's uniforms, vertices and its exposure meter over memory the later parts still
-        // read (with no VRAM mirror, an iGPU: guest memory read in place): flashes and garbage)
-        const auto finished_in = [&](uint64_t v) {
-            auto it = value_rec.find(v);
-            if (it == value_rec.end()) value_rec.emplace(v, seq);
-            else if (it->second < seq) it->second = seq;
-        };
-        for (uint64_t v : rec_open_values) finished_in(v);
-        if (r.value) finished_in(r.value);
-        rec_open_values.clear();
-        while (value_rec.size() > 8192) value_rec.erase(value_rec.begin());
-        if (r.part) part_rec.emplace_hint(part_rec.end(), r.part, seq);
-        while (part_rec.size() > 8192) part_rec.erase(part_rec.begin());
-        rec_map_cv.notify_all();
-    };
+    const auto map_recording = [&] { rec_map_put(rec_open_values, r.value, r.part, seq); };
+    const bool hold = ra.on && rec::parts_wanted() && ra.n < record_ahead::kMostHeld;   // (record_ahead.h: its submit kept until the signal, and it is not to be found before)
+    if (ra.on && !hold) ra_let_go(false);
     if (rec_timeline) {   // (and its number on the recordings' timeline; every caller holds replay_mu: in order)
         seq = ++rec_seq;
         signals[nsig].semaphore = rec_timeline;
         signals[nsig].value = seq;
         signals[nsig].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         nsig++;
-        if (!batch_on()) map_recording();
+        if (!batch_on() && !hold) map_recording();
     }
     si.signalSemaphoreInfoCount = nsig;
     si.pSignalSemaphoreInfos = nsig ? signals : nullptr;
     // (RX_VK_RECORDER_PARTS: its two ends and its submit go to the recorder thread after the part's packets, and the replay goes on
     // into the next part at once. It is found by the waiters here, held or not: a waiter waits for its submit first, wait_rec_seq)
     // doc: docs/dev/reference/threads.md#the-hand-off-by-part
+    if (hold) return ra_hold({&r, signal.value, seq, reflex_frame(), uploads, signal_value, upload_begun});
     if (rec::parts_wanted()) {
         if (seq && batch_on()) map_recording();
         return post_part_submit({&r, signal.value, seq, reflex_frame(), uploads, signal_value, upload_begun});
@@ -1404,10 +1444,12 @@ void submit_recording(Recording& r, bool signal_value = true, uint64_t signal_at
 /// two command buffers ended, then submitted with what submit_recording chose (the timeline value, the recording's number, the
 /// Reflex frame), or held with batch_submits under the queue's lock. On the recorder its ends and submit wait for nothing
 /// (boundary()), and the queue's lock says the recorder waits for it (QueueMutex)
-void part_submit(const PartSubmit& s) {
+void part_ends(const PartSubmit& s) {
+    if (s.upload_begun && vkEndCommandBuffer(s.r->upload) == VK_ERROR_DEVICE_LOST) device_lost();
+    if (vkEndCommandBuffer(s.r->cmd) == VK_ERROR_DEVICE_LOST) device_lost();
+}
+void part_queue(const PartSubmit& s) {
     Recording& r = *s.r;
-    if (s.upload_begun && vkEndCommandBuffer(r.upload) == VK_ERROR_DEVICE_LOST) device_lost();
-    if (vkEndCommandBuffer(r.cmd) == VK_ERROR_DEVICE_LOST) device_lost();
     if (gtl_on()) gtl_submit_ns[r.slot] = gtl_now();   // (RX_VK_GPU_TIMELINE: the submit's own time, here, not the part's end)
     VkSemaphoreSubmitInfo signals[2] = {{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO}};
     uint32_t nsig = 0;
@@ -1458,6 +1500,7 @@ void part_submit(const PartSubmit& s) {
     }
     if (s.seq) note_seq_sent(s.seq);
 }
+void part_submit(const PartSubmit& s) { part_ends(s), part_queue(s); }
 /// (RX_VK_RECORDER_PARTS) The part's end and submit to the recorder thread (rec::post_part), its number kept for the slot's reuse;
 /// not taken (no ring, the queue's lock held here): made here at once
 [[noreturn]] void replay_fatal(const char* why);   // (below)
@@ -1468,6 +1511,16 @@ void post_part_submit(const PartSubmit& s) {
     rec_ticket[r.slot] = rec::post_part([s] { part_submit(s); });
     if (!rec_ticket[r.slot]) part_submit(s), rec::part_made_here();
     rec_end_pos[r.slot] = rec::produced();   // (the ring's position after its end and submit: R is past it once they are made)
+}
+
+/// (record_ahead.h; replay_mu held) A part that is held: ended by the recorder in its turn, its submit kept (ra_let_go)
+void ra_hold(const PartSubmit& s) {
+    HeldPart& h = ra.parts[ra.n++];
+    h.s = s, h.values.swap(rec_open_values), rec_open_values.clear();
+    Recording& r = *s.r;
+    rec_ticket[r.slot] = rec::post_part([s] { part_ends(s); });
+    if (!rec_ticket[r.slot]) part_ends(s), rec::part_made_here();
+    rec_end_pos[r.slot] = rec::produced();
 }
 
 void ensure_upload_begun(Recording& r) {
@@ -1920,7 +1973,7 @@ uint64_t ub_overlay(uint64_t addr, uint64_t n, uint8_t* base, uint64_t (*alloc)(
     const uint64_t at = alloc(n, align);
     if (at == UINT64_MAX) return UINT64_MAX;
     uint8_t* p = base + at;
-    if (!memory_read_as_submitted(addr, p, n)) std::memset(p, 0, n);
+    if (!memory_read_as_submitted(addr, p, n, record_ahead::Exact)) std::memset(p, 0, n);
     for (size_t i = first; i < lim; i++) {
         const UbUpdate& u = ub_updates[i];
         const uint64_t lo = std::max(addr, u.dst), hi = std::min(addr + n, u.dst + u.bytes.size());
@@ -1944,7 +1997,7 @@ bool ub_read(uint64_t addr, void* dst, uint64_t n) {
         }
     }
     const uint64_t page = n == 4 ? memory_page_stamp(addr) : 0;
-    if (!memory_read_as_submitted(addr, dst, n)) return false;
+    if (!memory_read_as_submitted(addr, dst, n, record_ahead::Exact)) return false;
     // (most words are not inside an inline update: the scan that finds that is kept for the gap, and the next words
     // in the gap do not walk the list. A word kept from that gap is the capture's own bytes)
     if (ub_gap_holds(addr, n, 0, lim) || ub_try_gap(0, lim, addr, n)) {
@@ -2292,6 +2345,7 @@ bool op_is_work(uint32_t op) {
     return op == NOP_DRAW || op == NOP_DRAW_IDX || op == NOP_DRAW_INDIRECT || op == NOP_DRAW_MESH || op == NOP_DISPATCH ||
            op == NOP_DISPATCH_INDIRECT;
 }
+bool ra_pause_due(uint32_t op);   // (record_ahead.h: below, with the render thread's jobs)
 
 void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActorSnapshot& turf_actor,
             const uint8_t* end = nullptr) {
@@ -2306,6 +2360,11 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
         }
         nvn_op_hdr h;
         std::memcpy(&h, p, sizeof h);
+        if (ra.taken && suspend_ok && ra_pause_due(h.op)) {   // (recorded ahead of its signal: a job is there. On from here after it)
+            if (batches && fallback_batch_pending()) fallback_batch_flush(cmd);
+            ra.paused = true, suspend_at = p;
+            return;
+        }
         if (batches && fallback_batch_pending() && !fallback_batch_goes_on(h.op, p + 8, h.size - 8)) fallback_batch_flush(cmd);
         if (note_ops) memory_writer_note(h.op, 0);
         bool split_after = false;   // (RX_VK_READBACK_EARLY: an update of uniforms the CPU reads back: its part ends after it)
@@ -2332,7 +2391,7 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
             uint32_t v = e.value;
             if (e.mode == NVN_EVENT_SIGNAL_MODE_ADD) {   // (the add on the CPU's view: events are few and in order)
                 uint32_t old = 0;
-                host->gpu_read(e.gpu, &old, 4);
+                memory_live_read(e.gpu, &old, 4);
                 v = old + e.value;
             }
             end_pass(cmd);
@@ -2452,7 +2511,7 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
                 for (uint64_t done = 0; done < c.size;) {
                     uint8_t buf[65536];
                     const uint64_t k = std::min<uint64_t>(sizeof buf, c.size - done);
-                    if (!host->gpu_read(c.src + done, buf, k) || !guest_cpu_write(c.dst + done, buf, k)) break;
+                    if (!memory_live_read(c.src + done, buf, k) || !guest_cpu_write(c.dst + done, buf, k)) break;
                     done += k;
                 }
             }
@@ -2684,8 +2743,8 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
             const auto r = payload<nvn_p_render_cond>(a, avail);
             uint64_t x = r.x, y = r.y;
             if (!r.snapped) {
-                host->gpu_read(r.addr, &x, 8);
-                host->gpu_read(r.addr + 16, &y, 8);
+                memory_live_read(r.addr, &x, 8);
+                memory_live_read(r.addr + 16, &y, 8);
             }
             s.render_enabled = r.mode == 0 ? x == y : x != y;
             {   // (RX_VK_COND_ALWAYS=1 (test): every condition holds. The frame log's dark frames dump the last ones)
@@ -3225,7 +3284,7 @@ void submit_memory_work(uint64_t value) {
     // taken, which with the replay thread is at every submit, left every other CPU write uncollected. Textures never
     // saw them: MK World's font cache kept its first glyphs (the menus lost letters), CPU-streamed terrain went stale)
     const auto m1 = std::chrono::steady_clock::now();
-    memory_take_capture(value, completed());
+    memory_take_capture(value, completed(), ra.take_ahead);
     const auto m2 = std::chrono::steady_clock::now();
     memory_collect_written();
     memory_check_submit(value);   // (RX_VK_MEM_CHECK: nothing unless it is set)
@@ -3259,6 +3318,7 @@ void submit_memory_work(uint64_t value) {
 // first, had the registrations made meanwhile reach its draws before it: the menus' scenes in rectangles of fog.)
 struct QueueRun {   // (a queue stopped at a wait)
     bool waiting = false;
+    bool paused = false;             // (ps5, record_ahead.h: stopped for a job, not at a wait: p is any op, or null, the command buffer's start)
     std::vector<uint64_t> handles;   // (the submission it stopped in)
     int cb = 0;                      // (its command buffer, and the wait there)
     const uint8_t* p = nullptr;
@@ -3271,6 +3331,7 @@ struct QueueRun {   // (a queue stopped at a wait)
 };
 std::unordered_map<uint64_t, QueueRun> qruns;
 std::atomic<int> blocked_n{0};                      // (queues stopped, for the other threads)
+std::atomic<int> q_waiting{0};                      // (ps5: the render thread's jobs not begun, for a look without q_mu)
 std::chrono::steady_clock::time_point blocked_since;
 // (longshot, RX_VK_SYNC_WATCH_EVENT) what wakes sync_watch (see there). On unless 0 (docs/dev/standards.md, Switches); not measured in play yet
 bool sync_watch_event_on() {
@@ -3513,12 +3574,13 @@ std::atomic<int64_t> st_held_releases{0};
 /// Whether a stopped queue waits on an event whose value is guest memory's (never set by the stream or nvnEventSignal)
 bool waits_on_memory_event() {
     for (const auto& [queue, q] : qruns)
-        if (q.waiting && !ev_values.count(wait_at(q.p).gpu)) return true;
+        if (q.waiting && !q.paused && !ev_values.count(wait_at(q.p).gpu)) return true;
     return false;
 }
 void update_blocked() {
     int n = 0;
     for (const auto& [queue, q] : qruns) n += q.blocked();
+    n += ra.taken;   // (record_ahead.h: all of it recorded, maybe, and held)
     const int was = blocked_n.load();
     const bool mem_was = ev_wait_in_memory.load(std::memory_order_acquire);
     ev_wait_in_memory.store(n && waits_on_memory_event(), std::memory_order_release);
@@ -3608,7 +3670,7 @@ void finish_recording(uint64_t value) {
     occ_copy_part(r.cmd);
     const uint64_t oldest = oldest_unfinished();
     const uint64_t at = oldest == UINT64_MAX ? done_max : std::min(done_max, oldest - 1);
-    const bool signal = at > signaled;
+    const bool signal = at > signaled && !ra.on;   // (held: when it is let go)
     if (signal) signaled = at, memory_replayed_through(at);
     submit_recording(r, signal, at);
     rec_close();   // (its last part is on the recordings' timeline now: an early read's writers are all known)
@@ -3702,28 +3764,29 @@ bool run_submit(const uint64_t* handles, int n, uint64_t value, uint64_t queue, 
     }
     if (stop) {
         QueueRun& q = qruns[queue];
-        q.waiting = true;
+        q.waiting = true, q.paused = ra.paused;
         q.handles.assign(handles, handles + n);
         q.cb = cb, q.p = stop, q.value = value;
         q.turf_actor = turf_actor;
-        if (value > q.ahead_upto) {   // (longshot: its reports "visible" until they are replayed; once a submission: a later
+        if (value > q.ahead_upto && !q.paused) {   // (longshot: its reports "visible" until they are replayed; once a submission: a later
             occ_visible_ahead(handles, n, cb, stop, occ_list);   // stop in it holds back less of it)
             q.ahead_upto = value;
         }
-        if (st_stops++ < 12) {
+        if (!q.paused && st_stops++ < 12) {
             const nvn_p_wait_event w = wait_at(stop);
             logf("vk: submission %llu (queue %#llx) stopped at command buffer %d's wait for event %#llx %s %u (has %u)",
                  (unsigned long long)value, (unsigned long long)queue, cb, (unsigned long long)w.gpu,
                  w.mode == 0 ? "==" : ">=", w.value, event_value_in(ev_values, w.gpu));
         }
-        if (st_stops % 6000 == 0) log_order_stats();
+        if (!q.paused && st_stops % 6000 == 0) log_order_stats();
     } else {
         done_max = std::max(done_max, value);
         rec_open_values.push_back(value);
     }
     if (!burst_open) rb_span_close(), finish_recording(value);   // (a burst's: at its end)
     if (stop) return false;
-    if (pushed.load() < value) pushed = value;
+    if (ra.on) ra.pushed = std::max(ra.pushed, value);   // (held: a wait for all that is pushed would be one for the signal)
+    else if (pushed.load() < value) pushed = value;
     st_submits++;
     if (!burst_open && dump_pending()) wait_value(value), dump_write();
     return true;
@@ -3744,7 +3807,7 @@ void resume_queue(uint64_t queue, bool forced) {
             bool cpu_event = false;
             if (!forced && !async_on()) {   // (the render thread: taken at the signal, event_signal_queued)
                 std::lock_guard ek(ev_cpu_mu);
-                cpu_event = cpu_events.count(wait_at(q.p).gpu) != 0;
+                cpu_event = !q.paused && cpu_events.count(wait_at(q.p).gpu) != 0;
             }
             if (cpu_event) {
                 std::lock_guard lk(replay_mu);
@@ -3755,8 +3818,10 @@ void resume_queue(uint64_t queue, bool forced) {
             q.waiting = false;
             std::vector<uint64_t> handles = std::move(q.handles);
             q.handles.clear();
-            const uint8_t* from = forced ? op_next(q.p) : q.p;
-            (forced ? st_forced_waits : st_resumed)++;
+            const bool past = forced && !q.paused;
+            const uint8_t* from = past ? op_next(q.p) : q.p;
+            if (!q.paused) (forced ? st_forced_waits : st_resumed)++;
+            q.paused = false;
             met_resumed_at = forced ? nullptr : from;   // (its wait: met, and its capture taken or not wanted)
             const bool went = run_submit(handles.data(), (int)handles.size(), q.value, queue, false, q.turf_actor, q.cb, from, true);
             met_resumed_at = nullptr;
@@ -3772,8 +3837,9 @@ void resume_queue(uint64_t queue, bool forced) {
 /// (longshot, the render thread) Whether a queue is stopped at a wait for an event the CPU signals (nvnEventSignal has set
 /// it before) that is not met: its frame's data is not all written yet (present held, replay_thread_main)
 bool cpu_wait_unmet() {
+    if (ra.taken) return true;   // (gone past, its work held: record_ahead.h)
     for (const auto& [queue, q] : qruns) {
-        if (!q.waiting) continue;
+        if (!q.waiting || q.paused) continue;
         {
             std::lock_guard ek(ev_cpu_mu);
             if (!cpu_events.count(wait_at(q.p).gpu)) continue;
@@ -3787,13 +3853,21 @@ void schedule() {
     // (the CPU's signals made before this look: counted before the first wait is tested, so one made meanwhile, which a
     // test may or may not have seen, is still to be looked at; said once every queue those let on is recorded)
     const uint64_t signals = ev_cpu_signals.load(std::memory_order_acquire);
+    // (ps5, record_ahead.h: from the queue that was stopped for a job on, so that the queues go on in the order they would have without the stop)
+    bool paused = false;
+    uint64_t from = 0, oldest = UINT64_MAX;
+    for (auto& [queue, q] : qruns)
+        if (q.waiting && q.paused && q.value < oldest) paused = true, from = queue, oldest = q.value;
     for (bool moved = true; moved;) {
         moved = false;
-        for (auto& [queue, q] : qruns)
-            if (q.waiting && wait_met_at(q.p)) {
+        for (auto& [queue, q] : qruns) {
+            if (paused && queue != from) continue;
+            paused = false;
+            if (!ra.paused && q.waiting && (q.paused || wait_met_at(q.p))) {   // (ra.paused: a job is there again)
                 resume_queue(queue, false);
-                moved = true;
+                moved = !ra.paused;
             }
+        }
     }
     // (in a burst the recording of what this look let on is finished at the burst's end, and the count is said there)
     if (burst_open) ev_looked = signals, ev_looked_any = true;
@@ -3802,6 +3876,7 @@ void schedule() {
 /// Every stopped queue on now (why: an index of st_forced): in turn as their waits allow; when all of them wait, the
 /// oldest past its wait
 void drain(int why) {
+    if (ra.taken) ra_give_up();
     if (oldest_unfinished() == UINT64_MAX) return;
     st_forced[why]++;
     st_stopped_max_ms = std::max(st_stopped_max_ms,
@@ -4006,6 +4081,17 @@ void submit_job(std::vector<uint64_t>& handles, uint64_t value, uint64_t queue, 
     const bool may_stop = !dump_on();
     if (!may_stop) drain(2);
     auto it = qruns.find(queue);
+    // (record_ahead.h: a queue that is not stopped any more, its work recorded ahead, with more jobs there: the work after them. ra_step goes on with it)
+    if (ra.taken && (it == qruns.end() || !it->second.blocked()) && ra_enough()) {
+        std::lock_guard lk(replay_mu);
+        if (frame_submits.empty()) frame_first_value = value;
+        frame_submits.push_back({handles, value, turf_actor});
+        submit_memory_work(value);
+        QueueRun& q = qruns[queue];
+        q.waiting = q.paused = true;
+        q.handles = std::move(handles), q.cb = 0, q.p = nullptr, q.value = value, q.turf_actor = turf_actor;
+        return;
+    }
     if (it != qruns.end() && it->second.blocked()) {   // (its memory work now, in the order of the submits)
         std::lock_guard lk(replay_mu);
         if (frame_submits.empty()) frame_first_value = value;
@@ -4245,6 +4331,8 @@ int wait_inner(uint64_t f, uint64_t timeout_ns) {
     if (res == VK_ERROR_DEVICE_LOST) device_lost();
     return res == VK_SUCCESS;
 }
+/// (ps5, record_ahead.h; a thread of the game's) replay_mu, and nothing held: what is recorded has gone to the GPU, for work of this thread's own after it
+void ahead_lock(std::unique_lock<::mkwvk::rec::DrainingMutex>& lk);
 void wait_queue_empty();
 bool replay_behind();
 void finish() {
@@ -5154,7 +5242,8 @@ void invalidate(uint64_t gpu, uint64_t size) {
             logf("vk: invalidate %#llx +%#llx: textures there; the catch-ups waited %.2f ms each (300 calls)",
                  (unsigned long long)gpu, (unsigned long long)size, ns.exchange(0) / 300.0 / 1e6);
     }
-    std::lock_guard lk(replay_mu);
+    std::unique_lock lk(replay_mu, std::defer_lock);
+    ahead_lock(lk);
     texture_flush_to_guest(gpu, size);
 }
 /// (longshot) invalidate with the game's virtual core kept (host/rx_backend.c rx_nvn_invalidate, nvn_invalidate_quick): 1 when
@@ -8877,7 +8966,8 @@ void set_texture_pool_size(int) {}
 void read_texels(const nvn_tex* t, unsigned level, unsigned layer0, const NVNcopyRegion* r, uint8_t* dst, uint64_t row,
                  uint64_t img) {
     finish();   // (what the submits before it wrote)
-    std::lock_guard lk(replay_mu);
+    std::unique_lock lk(replay_mu, std::defer_lock);
+    ahead_lock(lk);
     {   // (RX_VK_LOG_READ_TEXELS=1: the CPU reading textures back, 200 lines: are they ones the GPU wrote?)
         static const bool log_reads = env_on("RX_VK_LOG_READ_TEXELS");
         static int logged;
@@ -8916,14 +9006,16 @@ void vmap_changing(uint64_t gpu, uint64_t size) {
              (unsigned long long)(gpu + size), (int)listed, (int)behind, (int)listed_after);
     if (!listed_after) return;
     wait_queue_empty();   // (the work the game recorded before: submitted)
-    std::lock_guard lk(replay_mu);
+    std::unique_lock lk(replay_mu, std::defer_lock);
+    ahead_lock(lk);
     const int n = texture_flush_to_guest(gpu, size);
     if (log_calls && logged < 300) logf("vk: vmap changing %#llx: %d written back", (unsigned long long)gpu, n);
 }
 void write_texels(const nvn_tex* t, unsigned level, unsigned layer0, const NVNcopyRegion* r, const uint8_t* src,
                   uint64_t row, uint64_t img) {
     finish();   // (after the submits before it read the texture)
-    std::lock_guard lk(replay_mu);
+    std::unique_lock lk(replay_mu, std::defer_lock);
+    ahead_lock(lk);
     texture_read_texels(t, level, layer0, r, const_cast<uint8_t*>(src), row, img, true);
 }
 void stats(int64_t* draws, int64_t* skipped, int64_t* pipelines) {
@@ -9083,6 +9175,7 @@ bool job_wait(std::unique_lock<std::mutex>& lk, Job& j, bool present_held, bool 
         }
     const bool have = gate_ready();
     if (have) j = std::move(q_jobs.front()), q_jobs.pop_front();
+    if (have) q_waiting.store((int)q_jobs.size(), std::memory_order_release);
     if (guard) {
         if (have && rt_ready_set) {
             const int64_t woke =
@@ -9157,10 +9250,13 @@ struct {
         sig_caps, walk_ns, tex_page_only, tex_exact, rb_exact, lag_ns, lag_max;
 } bh_st;
 void rt_home_frame();   // (longshot, RX_VK_RT_HOME=1's guard, below: at each of the render thread's presents)
+void ra_frame();        // (ps5, record_ahead.h, below: the same)
+void ra_log(double frames);
 void bh_shown(const std::chrono::steady_clock::time_point& handed) {   // (a present made: how long after the game handed it over)
     const int64_t d = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - handed).count();
     bh_st.lag_ns += d;
     if (d > bh_st.lag_max.load()) bh_st.lag_max = d;
+    ra_frame();
     rt_home_frame();
 }
 int64_t bh_now() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
@@ -9170,6 +9266,7 @@ void bh_log() {
     const int64_t now = bh_now();
     const double frames = 600.0, wall = (now - last) / 1e6 / frames;
     last = now;
+    ra_log(frames);
     const double sub = bh_st.job_ns[0].exchange(0) / 1e6 / frames, pres = bh_st.job_ns[1].exchange(0) / 1e6 / frames,
                  other = bh_st.job_ns[2].exchange(0) / 1e6 / frames;
     const int64_t rn = bh_st.room_n.exchange(0), cn = bh_st.catchup_n.exchange(0);
@@ -9208,6 +9305,195 @@ void bh_log() {
     memory_capture_buffers_log();   // (RX_VK_CAP_READY: the capture buffers made, taken and let go)
     fo_log(frames);
 }
+// ---- (ps5) RX_VK_RECORD_AHEAD, record_ahead.h: the render thread goes past the CPU's signal while it has no job ----
+/// On on the PS5 unless RX_VK_RECORD_AHEAD=0, off elsewhere unless =1. Only where the GPU reads the game's memory in place (a mirror is filled by the recording,
+/// from captures that are not there yet), and not with what makes the replay go another way (a dump, whole frames, real occlusion counts, early readbacks)
+bool ra_wanted() {
+    static const bool on = [] {
+#ifdef __PROSPERO__
+        const bool asked = env_on_or("RX_VK_RECORD_AHEAD", 1);
+#else
+        const bool asked = env_on_or("RX_VK_RECORD_AHEAD", 0);
+#endif
+        const char* why = !asked ? "RX_VK_RECORD_AHEAD" : !async_on() ? "no render thread" : memory_mirrors_on() ? "the pools have mirrors" :
+                          gate_on() ? "RX_VK_FRAME_GATE" : readback_early_on() ? "RX_VK_READBACK_EARLY" : occ_queries_on() ? "RX_VK_OCC_QUERIES" : nullptr;
+        if (why) logf("vk: a frame's work is recorded once the game has signalled it, as before (%s)", why);
+        else logf("vk: a frame's work is recorded ahead of the game's signal for it, and held until then (RX_VK_RECORD_AHEAD=0: as before)");
+        return !why;
+    }();
+    return on;
+}
+/// Whether this frame's work may be: a scene's (a film's pictures are written by the game after its submits), and nothing has spoken against it
+bool ra_may() { return ra_wanted() && ra.draws >= record_ahead::kSceneDraws && ra_trust.on(bh_now()) && rec::parts_wanted() && !dump_on(); }
+/// Whether what is recorded ahead stops here: a job is there, no more can be held, or a thread of the game's asks for the renderer
+bool ra_enough() {
+    return !ra.on || ra.n >= record_ahead::kHeldFull || q_waiting.load(std::memory_order_relaxed) > 0 || ra_askers.load(std::memory_order_relaxed) > 0;
+}
+bool ra_pause_due(uint32_t op) {
+    if (!ra.pause.now(ra_enough(), draw_pass_open(), op_is_work(op))) return false;
+    ra_st.pauses++;
+    return true;
+}
+/// (a stopped queue) whether it stopped at a wait for the CPU's signal, which has not come
+bool ra_at_signal(const QueueRun& q) {
+    if (!q.waiting || q.paused) return false;
+    {
+        std::lock_guard ek(ev_cpu_mu);
+        if (!cpu_events.count(wait_at(q.p).gpu)) return false;
+    }
+    return !wait_met_at(q.p);
+}
+/// A submit's job, before its memory work. Its late pages come again with the signal's capture, and the draws all wait for the signal: this thread waits for one
+/// only when work before the signal reads it (vk_memory.cpp late_defer_cpu_read)
+void ra_submit_begins() { ra.subs++, ra.take_ahead = ra_may(); }
+/// The work stopped at a wait for the CPU's signal goes on past it, and what it lets on after it (the game's other queues wait for each other's events), and all
+/// that is held
+bool ra_begin() {
+    if (ra.subs < ra.subs_was || !ra_may()) return false;   // (as many submits as the frame before had are here: each that comes later is a stop)
+    uint64_t best = UINT64_MAX;
+    const QueueRun* at = nullptr;
+    for (const auto& [queue, q] : qruns)
+        if (q.blocked() && q.oldest() < best && ra_at_signal(q)) best = q.oldest(), at = &q;
+    if (!at) return false;
+    ra.event = wait_at(at->p);
+    {
+        std::lock_guard lk(replay_mu);
+        memory_ahead_begin();
+        ra.on = true, ra.n = 0, ra.pushed = 0;
+        ra_held.store(true, std::memory_order_release);
+    }
+    ra.taken = true;
+    ev_values[ra.event.gpu] = ra.event.value;   // (the replay's own idea of it; the signal's job sets it)
+    int64_t x;
+    draw_stats(&ra.draws0, &x, &x, &x);
+    ra_st.frames++;
+    return true;
+}
+/// The render thread has no job: some of the work that waits for the CPU's signal is recorded. false: nothing to do so with
+bool ra_step() {
+    if (!blocked_n.load(std::memory_order_relaxed) || q_waiting.load(std::memory_order_acquire) > 0 || ra_askers.load(std::memory_order_acquire) > 0) return false;
+    if (ra.taken) {
+        if (ra_enough()) return false;
+        bool paused = false;
+        for (const auto& [queue, q] : qruns) paused |= q.waiting && q.paused;
+        if (!paused) return false;   // (all of it recorded, or at a wait for something else)
+    } else if (!ra_begin()) {
+        return false;
+    }
+    const int64_t t0 = bh_now();
+    burst_begin(0);
+    schedule();
+    burst_end();
+    update_blocked();
+    const int64_t took = bh_now() - t0;
+    ra_st.steps++, ra_st.ns += took;
+    bh_st.job_ns[0] += took, render_jobs_ns.fetch_add(took, std::memory_order_relaxed);
+    return true;
+}
+/// (replay_mu held) What is held goes to the GPU, in order. signalled: by the CPU's signal, on the render thread; its marks and the look at its reads follow the
+/// signal's capture (ra_look). Else for a thread of the game's or because the signal does not come: the GPU may then read what the game has not written yet, as when
+/// a stopped queue is made to go on
+void ra_let_go(bool signalled) {
+    const int64_t t0 = bh_now();
+    memory_ahead_end(signalled, ra.frame % record_ahead::kLookAtAll == 0);
+    if (ra.n && ra_thread) {   // (the timeline's value, as finish_recording signals it; qruns is the render thread's)
+        const uint64_t oldest = oldest_unfinished();
+        const uint64_t at = oldest == UINT64_MAX ? done_max : std::min(done_max, oldest - 1);
+        PartSubmit& last = ra.parts[ra.n - 1].s;
+        if (at > signaled) signaled = at, memory_replayed_through(at), last.signal_value = true, last.value = at;
+    }
+    for (int i = 0; i < ra.n; i++) {
+        HeldPart& h = ra.parts[i];
+        Recording& r = *h.s.r;
+        if (h.s.seq) rec_map_put(h.values, r.value, r.part, h.s.seq);
+        h.values.clear();
+        const PartSubmit s = h.s;
+        rec_ticket[r.slot] = rec::post_part([s] { part_queue(s); });
+        if (!rec_ticket[r.slot]) rec::settle_parts(rec::B_PART), part_queue(s), rec::part_made_here();
+        rec_end_pos[r.slot] = rec::produced();
+    }
+    if (pushed.load() < ra.pushed) pushed = ra.pushed;
+    if (!signalled) memory_ahead_marks(), memory_ahead_forget(ra_mem), ra_st.unsignalled++;
+    int64_t d = 0, x;
+    draw_stats(&d, &x, &x, &x);
+    ra_st.parts += ra.n, ra_st.draws += d - ra.draws0;
+    ra.on = false, ra.n = 0;
+    {
+        std::lock_guard wk(ra_mu);
+        ra_held.store(false, std::memory_order_release);
+    }
+    if (ra_askers.load(std::memory_order_acquire)) ra_cv.notify_all();
+    ra_st.go_ns += bh_now() - t0;
+}
+void ahead_lock(std::unique_lock<::mkwvk::rec::DrainingMutex>& lk) {
+    if (ra_thread) return lk.lock();
+    ra_askers.fetch_add(1, std::memory_order_acq_rel);
+    // (the signal is about to come, unless this is the thread it comes from; a wait with an end, as that thread may wait for this one)
+    if (ra_held.load(std::memory_order_acquire) && ra_signaller.load(std::memory_order_relaxed) != std::hash<std::thread::id>{}(std::this_thread::get_id())) {
+        std::unique_lock wk(ra_mu);
+        ra_cv.wait_for(wk, std::chrono::milliseconds(12), [] { return !ra_held.load(std::memory_order_acquire); });
+    }
+    lk.lock();
+    replay_ahead_first();
+    ra_askers.fetch_sub(1, std::memory_order_acq_rel);
+}
+/// (drain) The signal does not come: on without it
+void ra_give_up() {
+    std::lock_guard lk(replay_mu);
+    ra.taken = ra.paused = false;
+    if (ra.on) ra_let_go(false);
+}
+/// A CPU signal's job, first of all: is it the one? What is held goes. true: ra_look follows, after its capture is taken
+bool ra_signalled(const Job& j) {
+    if (!ra.taken || j.ev_gpu != ra.event.gpu || !event_wait_met(j.ev_value, ra.event.mode, ra.event.value)) return false;
+    std::lock_guard lk(replay_mu);
+    ra.taken = ra.paused = false;
+    if (!ra.on) return false;   // (gone before, for a thread of the game's)
+    const int64_t late = bh_now() - std::chrono::duration_cast<std::chrono::nanoseconds>(j.queued.time_since_epoch()).count();
+    ra_st.late_ns += late, ra_st.late_max = std::max(ra_st.late_max.load(), late);
+    ra_let_go(true);
+    return true;
+}
+/// The marks of what the GPU writes for it, given now; and whether the game changed anything the recording had read
+void ra_look() {
+    record_ahead::Reads::Found f;
+    {
+        std::lock_guard lk(replay_mu);
+        memory_ahead_marks();
+        memory_ahead_look(f);
+        memory_ahead_forget(ra_mem);
+    }
+    ra_st.looked += f.compared, ra_st.exact += f.exact, ra_st.pools += f.pools, ra_st.searches += f.searches, ra_st.unsure += f.unsure;
+    if (!(f.exact + f.pools)) return;
+    ra_st.wrong++;
+    static int said = 0;
+    if (said++ < 20)
+        logf("vk: recorded ahead: the game changed %lld of %lld things read before its signal (%lld of them other pools), the first %u bytes at %#llx: a frame with "
+             "the older ones", (long long)(f.exact + f.pools), (long long)f.compared, (long long)f.pools, f.first_n, (unsigned long long)f.first);
+    if (ra_trust.wrong(bh_now())) logf("vk: recorded ahead: %d such frames: not any more in this session, recorded at the signal as before", record_ahead::Trust::kMostWrong);
+}
+void ra_frame() {   // (a present made)
+    int64_t d = 0, x;
+    static int64_t was = 0;
+    draw_stats(&d, &x, &x, &x);
+    ra.draws = d - was, was = d, ra.frame++;
+    ra.subs_was = ra.subs, ra.subs = 0;
+}
+void ra_log(double frames) {
+    if (!ra_wanted()) return;
+    const int64_t n = ra_st.frames.exchange(0), late = ra_st.late_ns.exchange(0);
+    const HeldCounts m = ra_mem;   // (this thread's; a let-go of another's adds to it under replay_mu: a count off by one frame's at worst)
+    ra_mem = {};
+    const double by = n ? (double)n : 1.0;
+    logf("vk: recorded ahead of the game's signal (%.0f presents): %lld frames, in each %.2f ms, %.0f draws and %.1f parts before it (%.1f goes, %.1f stops for a job); "
+         "let go %.2f ms after the signal (%.2f at most), in %.2f ms; %lld without it, %lld of them for a thread of the game's; reads %.0f a frame, %.0f of them apart, "
+         "%.0f compared, %lld with other bytes in the same pools, %lld written again by then; CHANGED %lld and %lld other pools in %lld frames; %lld left out; %.1f writes kept a frame, %.1f late pages "
+         "left to the signal", frames, (long long)n, ra_st.ns.exchange(0) / 1e6 / by, ra_st.draws.exchange(0) / by, ra_st.parts.exchange(0) / by, ra_st.steps.exchange(0) / by,
+         ra_st.pauses.exchange(0) / by, late / 1e6 / by, ra_st.late_max.exchange(0) / 1e6, ra_st.go_ns.exchange(0) / 1e6 / by, (long long)ra_st.unsignalled.exchange(0),
+         (long long)ra_st.asked.exchange(0), m.reads / by, m.reads_apart / by, ra_st.looked.exchange(0) / by, (long long)ra_st.searches.exchange(0), (long long)ra_st.unsure.exchange(0),
+         (long long)ra_st.exact.exchange(0), (long long)ra_st.pools.exchange(0), (long long)ra_st.wrong.exchange(0), (long long)m.reads_left_out, m.writes / by, m.late / by);
+}
+
 int presents_ahead() {   // (RX_VK_PRESENTS_AHEAD=<n>: how many presents the game may hand over ahead of the replay; 1)
     static const int n = std::clamp(getenv("RX_VK_PRESENTS_AHEAD") ? atoi(getenv("RX_VK_PRESENTS_AHEAD")) : 1, 1, 8);
     return n;
@@ -9958,9 +10244,13 @@ void replay_thread_main() {
         std::lock_guard lk(q_mu);
         q_presents--, q_space.notify_all();
     };
+    ra_thread = true;
+    if (ra_wanted()) memory_ahead_want(true);
     for (;;) {
         Job j;
         bool have = false;
+        ra.paused = false;
+        if (!present_held && ra_step()) continue;   // (record_ahead.h: no job there, and work that waits for the CPU's signal)
         {
             std::unique_lock lk(q_mu);
             FpsRtWait rt_idle(fps_stats::kRtIdle);   // (the FPS counter's render lane: waiting for a job)
@@ -10000,7 +10290,9 @@ void replay_thread_main() {
         switch (j.kind) {
         case JOB_SUBMIT: {
             memory_check_expect_capture(j.cap_seq);   // (RX_VK_MEM_CHECK: its take is of the capture its submit made)
+            ra_submit_begins();
             submit_job(j.handles, j.value, j.queue, j.turf_actor, j.occ_listed ? &j.occ_list : nullptr);
+            ra.take_ahead = false;
             const bool log_recycle = j.occ_list.capacity() && occ_log_on();
             const auto t0 = log_recycle ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             occ_list_give(j.occ_list);
@@ -10052,6 +10344,7 @@ void replay_thread_main() {
                 std::lock_guard ek(ev_cpu_mu);
                 cpu_events.insert(j.ev_gpu);
             }
+            const bool let_go = ra_signalled(j);   // (record_ahead.h: first of all, the GPU has nothing to do)
             if (j.id) fa_signal_begin();   // (frame ahead's counters: what this capture brings, before it is taken)
             else fa_window.signals++;
             if (j.id) {   // (its capture: what the game wrote up to the signal, for the work that waited for it)
@@ -10063,6 +10356,7 @@ void replay_thread_main() {
                 memory_take_capture(j.queue, completed());
                 st_resume_captures++;
             }
+            if (let_go) ra_look();
             ev_values[j.ev_gpu] = j.ev_value;
             burst_begin(0);
             schedule();
@@ -10162,6 +10456,7 @@ void enqueue(Job&& j) {
         if (gate_values.size() > 64) gate_values.pop_front();
     }
     q_jobs.push_back(std::move(j));
+    q_waiting.store((int)q_jobs.size(), std::memory_order_release);
     q_cv.notify_one();
     rt_ready_note();   // (q_mu is let go right after)
 }
@@ -10536,7 +10831,8 @@ void event_signal_queued(uint64_t gpu, uint32_t value) {
     j.ev_gpu = gpu, j.ev_value = value;
     std::lock_guard lk(submit_order_mu);
     if (bh_signal_meets(gpu, value)) {
-        memory_capture_submit();
+        ra_signaller.store(std::hash<std::thread::id>{}(std::this_thread::get_id()), std::memory_order_relaxed);
+        memory_capture_submit(true);
         j.cap_seq = memory_check_capture_seq();   // (RX_VK_MEM_CHECK)
         j.id = 1, j.queue = q_values.load();   // (its capture, and the newest value handed out: the take's)
         bh_st.sig_caps++;
@@ -10613,8 +10909,14 @@ void part_adaptive_close() {
          (unsigned long long)part_adaptive_check.mismatches.load(std::memory_order_relaxed));
 }
 
+/// (vk_internal.h) Before work of the renderer's own goes to the GPU beside the parts, replay_mu held
+void replay_ahead_first() {
+    if (!ra.on) return;
+    ra_st.asked++, ra_trust.rest(bh_now());
+    ra_let_go(false);
+}
 bool replay_flush_upload(VkCommandBuffer& cur) {
-    if (!cur) return false;
+    if (!cur || ra.on) return false;   // (ps5: work held for the game's signal goes first, record_ahead.h: a longer one then)
     texture_upload_chunk_ending();   // (the BC3 group's encodes and copies, before cur can end)
     Recording* r = nullptr;
     if (rec_cur && rec_cur->upload == cur && !rec_cur->submitted) {

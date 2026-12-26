@@ -122,6 +122,7 @@ namespace {
 /* DEAD */
 std::deque<Dead> dead;
 void pool_put(Dead& d) { pooled.insert(d.image); }
+static void replay_ahead_first() {}   // (record_ahead.h: nothing is held here)
 /* READBACK */
 /* FLUSH */
 bool flush_record(Flush& f, VkCommandBuffer = VK_NULL_HANDLE) { f.buf = &a_buffer; return f.ok = true; }

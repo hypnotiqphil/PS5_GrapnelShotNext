@@ -46,7 +46,10 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # (tests/srccut.py: python -I leaves this folder off the path)
+from srccut import NOTHING_HELD   # noqa: E402
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 
@@ -871,7 +874,7 @@ def main():
                          "command buffer wrote since its last barrier (shadow_sync_copy's shadows) is not ordered before its reads")
     fixture = (FIXTURE
                .replace('@WBPAGES@', block(text, 'struct WbPages {'))
-               .replace('@WBNOTE@', text[text.index('bool wb_spans_on() {'):text.index('void wb_pages_note(uint64_t guest_lo, uint64_t guest_hi, uint64_t value, uint64_t part) {')] +
+               .replace('@WBNOTE@', NOTHING_HELD + text[text.index('bool wb_spans_on() {'):text.index('void wb_pages_note(uint64_t guest_lo, uint64_t guest_hi, uint64_t value, uint64_t part) {')] +
                         block(text, 'void wb_pages_note(uint64_t guest_lo, uint64_t guest_hi, uint64_t value, uint64_t part) {'))   # (and what it calls: RX_VK_WB_SPANS)
                .replace('@SECTION@', section(text, "// ---- the late pages' fix (longshot, 2026-11-13) ----", 'bool late_fix_pipe_ready() {'))
                .replace('@CAPTURE@', block(text, 'struct Capture {'))

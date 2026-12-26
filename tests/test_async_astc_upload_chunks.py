@@ -93,6 +93,7 @@ struct Recording {
 
 Recording recordings[1];
 Recording* rec_cur = &recordings[0];
+struct { bool on = false; } ra;   // (record_ahead.h: nothing is held here)
 
 void ensure_upload_begun(Recording&);
 static void texture_upload_chunk_ending() {}   // (the texel route's BC3 group: none here)
@@ -398,7 +399,7 @@ def main() -> None:
         raise SystemExit("FAIL: replay_flush_upload does not take VkCommandBuffer& cur to advance handle")
     if "up_cmd = cmd;" not in block(tex, "bool upload_astc_gpu("):
         raise SystemExit("FAIL: upload_astc_gpu does not update up_cmd = cmd after replay_flush_upload")
-    for fn_name in ("void submit_recording(", "void part_submit("):
+    for fn_name in ("void submit_recording(", "void part_queue("):
         fn_src = block(replay, fn_name)
         if "r.upload_idx > 0" not in fn_src or "vkQueueWaitIdle(dev.queue)" not in fn_src:
             raise SystemExit(f"FAIL: {fn_name} missing vkQueueWaitIdle(dev.queue) guard when r.upload_idx > 0 on error")

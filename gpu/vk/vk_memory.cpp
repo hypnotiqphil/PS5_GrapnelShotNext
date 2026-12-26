@@ -46,6 +46,7 @@
 #include "wb_cpu_words_fast.h"
 #include "mem_check.h"   // (RX_VK_MEM_CHECK: the memory sync's rules, counted)
 #include "late_replay.h"   // (a capture's late pages, completed at its take)
+#include "record_ahead.h"  // (ps5: RX_VK_RECORD_AHEAD, what the replay reads and writes while its work is held)
 #include "mirror_inherit.h"
 #include "retired_give_back.h"
 #include "sparse_mirror.h"
@@ -2235,6 +2236,28 @@ void late_fix_cpu_read(uint32_t page, VkBuffer buffer, uint8_t* slot, uint32_t o
 bool late_defer_any();   // (pools_mu held: RX_VK_LATE_DEFER, below)
 void late_defer_cpu_read(uint32_t page, uint64_t gen, uint32_t slot, VmaAllocation alloc, uint8_t* map);
 namespace {
+// ---- (ps5, record_ahead.h) what the replay reads, writes and marks while its work is held (RX_VK_RECORD_AHEAD) ----
+struct HeldMark { uint64_t lo, hi, value, part; };   // (wb_pages_note's)
+struct {
+    std::atomic<bool> on{false};      // (set and cleared under replay_mu; asked by the render thread, tl_ahead)
+    record_ahead::Reads reads;        // (replay_mu, as the rest)
+    record_ahead::Writes writes;
+    std::vector<HeldMark> marks;
+    uint64_t done0 = 0;               // (the timeline's counter as it began: a page with a newer write-back is one the GPU may still write)
+    int64_t writes_n = 0, late_n = 0; // (for the log: memory_ahead_counts)
+} held_mem;
+std::atomic<bool> ahead_wanted{false};   // (memory_ahead_want)
+record_ahead::LatePages ahead_late;      // (the game's thread: submit_order_mu)
+thread_local bool tl_ahead = false;      // (this thread is the one that records ahead)
+inline bool held_now() { return held_mem.on.load(std::memory_order_relaxed) && tl_ahead; }
+void held_read(uint64_t gpu, void* dst, uint64_t n, int kind, bool live = false);   // (below)
+/// (held_now) A write-back noted: kept, in this order; a program's draws bind the same range again and again
+void held_mark(const HeldMark& k) {
+    std::vector<HeldMark>& m = held_mem.marks;
+    for (size_t i = m.size(); i > 0 && i + 6 > m.size(); i--)
+        if (const HeldMark& o = m[i - 1]; o.lo == k.lo && o.hi == k.hi && o.value == k.value && o.part == k.part) return;
+    m.push_back(k);
+}
 /// 0: unreadable, 1: already read, 2: look in the capture under pools_mu. For a validated
 /// single physical page, live points to the fallback and the destination has not been touched.
 int submitted_read_unlocked(uint64_t gpu, void* dst, uint64_t n, uint64_t& guest, const uint8_t*& live) {
@@ -2308,11 +2331,14 @@ void submitted_read_counted(int64_t looked_up, int64_t from) {
              (long long)pages_from.load());
 }
 }  // namespace
-bool memory_read_as_submitted(uint64_t gpu, void* dst, uint64_t n) {
+bool memory_read_as_submitted(uint64_t gpu, void* dst, uint64_t n, int kind) {
     uint64_t guest = 0;
     const uint8_t* live;
     const int r = submitted_read_unlocked(gpu, dst, n, guest, live);
-    if (r != 2) return r != 0;
+    if (r != 2) {
+        if (r && held_now()) held_read(gpu, dst, n, kind);
+        return r != 0;
+    }
     int64_t from = 0;
     {
         std::lock_guard lk(pools_mu);
@@ -2320,6 +2346,7 @@ bool memory_read_as_submitted(uint64_t gpu, void* dst, uint64_t n) {
     }
     if (!from && live) std::memcpy(dst, live, n);
     submitted_read_counted(1, from);
+    if (held_now()) held_read(gpu, dst, n, kind);
     return true;
 }
 /// Several replay reads at once (a draw's uniform ranges, uniform_range): each as memory_read_as_submitted, with pools_mu
@@ -2330,14 +2357,24 @@ void memory_read_as_submitted_many(const SubmittedRead* reads, size_t count) {
     uint64_t guests[kMost];
     const uint8_t* live[kMost];
     size_t late[kMost], nlate = 0;
+    const bool held = held_now();   // (record_ahead.h: each kept once its bytes are there, below)
+    uint64_t made = 0;
+    const auto keep = [&] {
+        for (; made; made &= made - 1) {
+            const SubmittedRead& r = reads[__builtin_ctzll(made)];
+            held_read(r.gpu, r.dst, r.n, record_ahead::Exact);
+        }
+    };
     for (size_t i = 0; i < count; i++) {
         if (i >= kMost) {
-            memory_read_as_submitted(reads[i].gpu, reads[i].dst, reads[i].n);
+            memory_read_as_submitted(reads[i].gpu, reads[i].dst, reads[i].n, record_ahead::Exact);
             continue;
         }
-        if (submitted_read_unlocked(reads[i].gpu, reads[i].dst, reads[i].n, guests[i], live[i]) == 2) late[nlate++] = i;
+        const int r = submitted_read_unlocked(reads[i].gpu, reads[i].dst, reads[i].n, guests[i], live[i]);
+        if (r == 2) late[nlate++] = i;
+        if (r && held) made |= 1ull << i;
     }
-    if (!nlate) return;
+    if (!nlate) return keep();
     size_t missing = 0;
     int64_t from = 0;
     {
@@ -2355,6 +2392,12 @@ void memory_read_as_submitted_many(const SubmittedRead* reads, size_t count) {
         std::memcpy(reads[i].dst, live[i], reads[i].n);
     }
     submitted_read_counted((int64_t)nlate, from);
+    keep();
+}
+int memory_live_read(uint64_t gpu, void* dst, uint64_t n) {
+    const int ok = host->gpu_read(gpu, dst, n);
+    if (ok && held_now()) held_read(gpu, dst, n, record_ahead::Exact, true);
+    return ok;
 }
 
 uint64_t memory_capture_view() { return cap_view_gen.load(std::memory_order_acquire); }
@@ -2616,6 +2659,7 @@ template <class F> bool wb_edge_take(uint64_t p, uint32_t ra, uint32_t rb, F&& t
 }
 void wb_pages_note(uint64_t guest_lo, uint64_t guest_hi, uint64_t value, uint64_t part) {
     if (!value || guest_hi <= guest_lo) return;
+    if (held_now()) return held_mark({guest_lo, guest_hi, value, part});   // (record_ahead.h: given at the signal)
     std::lock_guard lk(wb_pages_mu);
     if (wb_spans_on()) {   // (before the pages' values: what a page held is its rest)
         constexpr uint64_t kBytes = 1ull << kPageShift;
@@ -2765,6 +2809,89 @@ bool guarded_copy(void* dst, const void* src, size_t n) {
     return true;
 }
 #endif
+namespace {
+/// (held_now) n bytes read into dst from gpu, as guest memory or a capture has them: kept for memory_ahead_look, then what the held work wrote there laid over
+/// them. A page read from its capture never had such a write in it, so there they stay (live: guest memory itself was read)
+void held_read(uint64_t gpu, void* dst, uint64_t n, int kind, bool live) {
+    if (n > record_ahead::kSearchMost) kind = record_ahead::Exact;
+    for (uint64_t at = 0; at < n;) {
+        const uint64_t a = gpu + at, k = std::min<uint64_t>(n - at, 4096 - (a & 4095));
+        const uint64_t guest = a < (1ull << 40) ? a : host->gpu_guest(a), page = guest >> kPageShift;
+        if (guest && page < kPages) {
+            uint8_t* const d = (uint8_t*)dst + at;
+            bool pending;
+            {
+                std::lock_guard lk(wb_pages_mu);
+                pending = wb_pages.get(page) > held_mem.done0;
+            }
+            held_mem.reads.keep(guest, d, (uint32_t)k, (record_ahead::Kind)kind, pending);
+            if (!held_mem.writes.empty()) {
+                const CapEntry e = cap_entry(page);   // (only this thread makes and drops them: take_capture)
+                if (live || !e.gen || e.gen != page_gen(page) || !cap_bufs.count(e.gen)) held_mem.writes.over(guest, d, (uint32_t)k);
+            }
+        }
+        at += k;
+    }
+}
+/// (held_now) A write of the replay's on the CPU: kept. false: not all of it is mapped, and none was kept
+bool held_write(uint64_t gpu, const void* src, uint64_t n) {
+    const auto pieces = [&](auto&& f) {
+        for (uint64_t at = 0; at < n;) {
+            const uint64_t a = gpu + at, k = std::min<uint64_t>(n - at, 4096 - (a & 4095));
+            const uint64_t guest = a < (1ull << 40) ? a : host->gpu_guest(a);
+            if (!guest || (guest >> kPageShift) >= kPages || !f(a, guest, (const uint8_t*)src + at, (uint32_t)k)) return false;
+            at += k;
+        }
+        return true;
+    };
+    if (!pieces([](uint64_t, uint64_t, const uint8_t*, uint32_t) { return true; })) return false;
+    held_mem.writes_n++;
+    return pieces([](uint64_t a, uint64_t guest, const uint8_t* b, uint32_t k) { return held_mem.writes.keep(a, guest, b, k), true; });
+}
+/// (vk_bank.cpp pointer_table's idea of a pointer) where the pool a word points into begins
+uint64_t pool_pointed_at(uint64_t v) {
+    if ((v & 3) || v < (1ull << 32) || v >= (1ull << 40) || !host->gpu_guest(v)) return 0;
+    return gpu_pool_start(v);
+}
+} // namespace
+void memory_ahead_want(bool on) { tl_ahead = on, ahead_wanted.store(on, std::memory_order_release); }
+void memory_ahead_begin() {
+    held_mem.reads.clear();
+    held_mem.done0 = vk_timeline_completed();
+    held_mem.on.store(true, std::memory_order_relaxed);
+}
+void memory_ahead_end(bool signalled, bool all) {
+    held_mem.on.store(false, std::memory_order_relaxed);
+    if (signalled) {
+        static uint8_t now[4096];
+        const uint8_t* const base = host->guest_base();
+        held_mem.reads.look(all, [&](const record_ahead::Reads::One& o) -> const uint8_t* {
+            return guarded_copy(now, base + o.guest, o.n) ? now : nullptr;
+        }, pool_pointed_at, [](const record_ahead::Reads::One& o) { return host->page_written((uint32_t)(o.guest >> kPageShift)) != 0; });
+    }
+    held_mem.writes.each([](uint64_t gpu, const void* b, uint32_t n) { guest_cpu_write(gpu, b, n); });
+    held_mem.writes.clear();
+}
+void memory_ahead_marks() {
+    for (const HeldMark& m : held_mem.marks) wb_pages_note(m.lo, m.hi, m.value, m.part);
+    held_mem.marks.clear();
+}
+void memory_ahead_look(record_ahead::Reads::Found& f) {
+    std::lock_guard lk(pools_mu);
+    const auto b = cap_bufs.find(cur_cap_gen);
+    const uint8_t* const taken = cur_cap_gen && b != cap_bufs.end() ? (const uint8_t*)b->second.map : nullptr;
+    held_mem.reads.compare(f, [&](const record_ahead::Reads::One& o) -> const uint8_t* {
+        const CapEntry e = cap_entry(o.guest >> kPageShift);
+        return taken && e.gen == cur_cap_gen ? taken + (uint64_t)e.slot * 4096 + (o.guest & 4095) : nullptr;
+    }, pool_pointed_at);
+}
+void memory_ahead_forget(HeldCounts& c) {
+    c.reads += held_mem.reads.kept(), c.reads_apart += (int64_t)held_mem.reads.size(), c.reads_left_out += held_mem.reads.left_out();
+    c.writes += held_mem.writes_n, c.late += held_mem.late_n;
+    held_mem.writes_n = held_mem.late_n = 0;
+    held_mem.reads.clear();
+}
+
 // ---- a capture's copies: on the submitting thread and two helpers, four from 12 CPU threads (RX_VK_CAPTURE_THREADS=<n>, 0-4): ~9 MB of the
 // game's dynamic data a submit, four submits a frame, ~1.4 ms on the game's thread each with one ----
 // (a page written and then unmapped before the submit faulted a plain copy: ReadProcessMemory fails on it instead.
@@ -2954,14 +3081,14 @@ void memory_capture_buffers_log() {
          ahead_b / 1048576.0, (long long)taken, (long long)gone, gone_b / 1048576.0, small, small_b / 1048576.0, large,
          large_b / 1048576.0, cap_ready_on() ? "on" : "off", (unsigned long long)(cap_arena_bytes_wanted() >> 20));
 }
-std::unique_ptr<Capture> capture_make();
+std::unique_ptr<Capture> capture_make(bool signal = false);
 void shadow_free(Pool& p);
 void shadow_forget(Pool& p, uint64_t at, uint64_t len);   // (the write-back's diff, below: a range its shadow no longer knows)
-void memory_capture_submit() {
+void memory_capture_submit(bool signal) {
 #ifdef TRACY_ENABLE
     HT_SCOPE("memory_capture_submit");
 #endif
-    std::unique_ptr<Capture> c = capture_make();
+    std::unique_ptr<Capture> c = capture_make(signal);
     // (RX_VK_MEM_CHECK: numbered as it is queued; the callers queue their captures and their jobs under one lock)
     if (mem_check_on()) mem_check_made_seq = c ? (c->check_seq = mem_checker().capture_made()) : 0;
     if (!c) return;
@@ -2995,7 +3122,7 @@ bool late_landed_by_part(uint64_t page, uint64_t done, uint64_t reached) {
 }
 /// (the pages the CPU wrote since the last capture, copied now: a submit's capture, or memory_capture_now's)
 uint64_t memory_captures_begun() { return captures_begun.load(std::memory_order_acquire); }
-std::unique_ptr<Capture> capture_make() {
+std::unique_ptr<Capture> capture_make(bool signal) {
 #ifdef TRACY_ENABLE
     HT_SCOPE("capture_make");
 #endif
@@ -3050,8 +3177,14 @@ std::unique_ptr<Capture> capture_make() {
     }
     captures_seen.store(true, std::memory_order_relaxed);
     const auto t_lock = std::chrono::steady_clock::now();
-    uint32_t* pages = nullptr;
-    const int64_t n = capture_scan(mirrored, &pages);
+    uint32_t* scanned = nullptr;
+    int64_t n = capture_scan(mirrored, &scanned);
+    const uint32_t* pages = scanned;
+    const bool ahead = ahead_wanted.load(std::memory_order_acquire);
+    if (signal && ahead && !ahead_late.empty()) {   // (record_ahead.h: the pages found late since the last signal, whose write-backs have landed by now)
+        const std::vector<uint32_t>& both = ahead_late.with(pages, std::max<int64_t>(n, 0));
+        pages = both.data(), n = (int64_t)both.size();
+    }
     if (n > 0) early_check_cpu_pages(pages, n, false, 0);   // (RX_VK_LOG_EARLY_CHECK: the CPU's writes)
     const auto t_scan = std::chrono::steady_clock::now();
     // (longshot) A page the CPU wrote that a submission still on the GPU writes back: the copy waits for that write-back.
@@ -3078,6 +3211,7 @@ std::unique_ptr<Capture> capture_make() {
                     if (pv > done && !late_landed_by_part(pages[i], done, c->late_reached)) {
                         v = std::max(v, pv);
                         if (cap_wait == 2) c->late.push_back((uint32_t)i), c->late_pv.push_back(pv);
+                        if (ahead && !signal) ahead_late.add(pages[i]);
                     }
                 }
         }
@@ -3117,7 +3251,7 @@ std::unique_ptr<Capture> capture_make() {
             flush_mapped(c->alloc, c->nbytes);
         }
     }
-    if (pages) host->free_pages(pages);
+    if (scanned) host->free_pages(scanned);
     {   // (what it cost, every 600 submits)
         static int64_t subs, written, copied;
         static double ms, ms_lock, ms_scan;
@@ -4219,6 +4353,7 @@ bool late_defer_any() { return !late_defer.empty(); }
 /// (pools_mu held) A read on the CPU of a page whose kept copy is late (late_defer_split): after the write-back it missed, the
 /// copy taken again from guest memory, as take_capture's wait did, then no longer late
 void late_defer_cpu_read(uint32_t page, uint64_t gen, uint32_t slot, VmaAllocation alloc, uint8_t* map) {
+    if (held_now()) return;   // (record_ahead.h: the copy as it is, and compared with the signal's, which has this page anew)
     const auto it = late_defer.find(page);
     if (it == late_defer.end()) return;
     const LateDefer d = it->second;
@@ -4254,7 +4389,9 @@ uint64_t late_defer_split(const Capture& c, std::vector<uint32_t>& out, std::vec
         if (c.late_pv[k] > wait) out.push_back(c.late[k]), out_pv.push_back(c.late_pv[k]);
     return wait;
 }
-bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed) {
+/// ahead: the CPU's signal is to come, and its capture brings the late pages again before the draws read them (record_ahead.h): none is waited for here but one
+/// in a texture's storage
+bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed, bool ahead = false) {
 #ifdef TRACY_ENABLE
     HT_SCOPE("take_capture");
 #endif
@@ -4271,7 +4408,8 @@ bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed
     if (c->late_value && c->map) {   // (the pages a submission still on the GPU writes back: see capture_make)
       if (!(fixed = late_fix_take(*c))) {
         uint64_t wait = c->late_value;
-        if (late_defer_on() && c->late_pv.size() == c->late.size()) wait = late_defer_split(*c, deferred, deferred_pv);
+        if ((ahead || late_defer_on()) && c->late_pv.size() == c->late.size()) wait = late_defer_split(*c, deferred, deferred_pv);
+        if (ahead) held_mem.late_n += (int64_t)deferred.size();
         // (timed apart: the replay thread waits here for the GPU, the more often the fewer pools have a mirror. With
         // RX_VK_MIRROR_MB=1024 on an 8 GB card it is most of a capture's 2.4-3 ms, six submits a frame)
         if (wait) {
@@ -4455,6 +4593,8 @@ bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed
                  cap_bufs.size(), (unsigned long long)(cap_bytes >> 20), cap_free.size(), shadow_n.load(std::memory_order_relaxed),
                  (unsigned long long)(shadow_n.load(std::memory_order_relaxed) >> 8));
             st_tk_all = st_tk_stamp = st_tk_copy = st_tk_late = st_tk_lock = 0, st_tk_late_n = 0;
+            if (!late_defer.empty() && !late_defer_on())   // (record_ahead.h's, of a frame that went on without its signal)
+                std::erase_if(late_defer, [](const auto& kv) { return !cap_bufs.count(kv.second.gen); });
             if (late_defer_on()) {   // (and the late pages left to their reads; a copy no read came for, gone with its capture)
                 std::erase_if(late_defer, [](const auto& kv) { return !cap_bufs.count(kv.second.gen); });
                 logf("vk: late pages left to their reads (600 takes): %lld pages in %lld takes (%lld kept with their capture), %lld "
@@ -4560,7 +4700,7 @@ void mem_check_take(const Capture* c, uint64_t value) {
                                  c->late.size(), c->late_done, c->late_reached);
 }
 } // namespace
-bool memory_take_capture(uint64_t value, uint64_t completed) {
+bool memory_take_capture(uint64_t value, uint64_t completed, bool ahead) {
     if (completed > mem_completed) mem_completed = completed;
     if (!capture_on()) return false;
     std::unique_ptr<Capture> c;
@@ -4574,7 +4714,7 @@ bool memory_take_capture(uint64_t value, uint64_t completed) {
     if (c) capture_late_at_replay(*c);   // (before the check hears of the take: its late pages, complete)
     if (mem_check_on()) mem_check_take(c.get(), value);
     if (!c) return false;
-    return take_capture(std::move(c), value, completed);
+    return take_capture(std::move(c), value, completed, ahead);
 }
 /// (longshot) A capture made and taken at once, for a submission going on from a wait the CPU's signal met
 /// (vk_replay.cpp resume_queue): the CPU's writes up to that signal, which the console's GPU reads after its wait
@@ -8538,6 +8678,7 @@ void shadow_written_collected(const uint32_t* pages, int64_t n) {
     shadow_written_to(shadow_written_collected_list, pages, n);
 }
 int guest_cpu_write(uint64_t gpu, const void* src, uint64_t n) {
+    if (held_now() && held_write(gpu, src, n)) return 1;   // (record_ahead.h: made at the signal)
     const int ok = host->gpu_write(gpu, src, n);
     guest_cpu_wrote(gpu, n);
     return ok;

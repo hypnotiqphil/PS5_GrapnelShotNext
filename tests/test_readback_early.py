@@ -37,7 +37,7 @@ import subprocess
 import tempfile
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # (tests/srccut.py: python -I leaves this folder off the path)
-from srccut import block, between   # noqa: E402
+from srccut import NOTHING_HELD, block, between   # noqa: E402
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 
@@ -593,7 +593,7 @@ def main():
     if collect.index("early_check_collect_begin()") > collect.index("host->collect_written(&pages)") or \
             "if (ec_gen) early_check_cpu_pages(pages, n, true, ec_gen);" not in collect:
         raise SystemExit("FAIL: memory_collect_written's generation is not taken before it collects, or its pages not reported")
-    if "if (n > 0) early_check_cpu_pages(pages, n, false, 0);" not in block(memory, "std::unique_ptr<Capture> capture_make() {"):
+    if "if (n > 0) early_check_cpu_pages(pages, n, false, 0);" not in block(memory, "std::unique_ptr<Capture> capture_make(bool signal) {"):
         raise SystemExit("FAIL: capture_make's collected pages are not reported to the early-read check")
     thread = block(replay, "void early_check_thread() {")
     if thread.index("host->gpu_read(e->gpu, snap.data(), e->size)") > thread.index("e->gen_2 = ec_full_begun.load();") or \
@@ -636,7 +636,7 @@ def main():
         tmp = Path(tmp)
         mem_src, mem_exe = tmp / "memory.cpp", tmp / ("memory.exe" if os.name == "nt" else "memory")
         rec_part = between(memory, "std::atomic<uint64_t> mem_rec_part{0}, mem_in_place_part{0};", "void note_in_place_read(")
-        mem_src.write_text(MEMORY.replace("/* PAGES */", pages).replace("/* REC_PART */", rec_part)
+        mem_src.write_text(MEMORY.replace("/* PAGES */", NOTHING_HELD + pages).replace("/* REC_PART */", rec_part)
                            .replace("/* WRITERS */", writers), encoding="utf-8")
         env_on = dict(os.environ, RX_VK_READBACK_EARLY="1")
         env_unset = {k: v for k, v in os.environ.items()

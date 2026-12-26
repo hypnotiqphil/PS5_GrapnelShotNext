@@ -520,6 +520,10 @@ bool async_on() { return true; }
 uint64_t completed() { return 0; }
 void memory_capture_now(uint64_t, uint64_t) {}
 void memory_capture_submit() {}
+void occ_answers_early(const uint64_t*, int) {}
+struct { bool on = false, taken = false, paused = false, take_ahead = false; uint64_t pushed = 0; } ra;   // (record_ahead.h: nothing is recorded ahead here)
+bool ra_enough() { return false; }
+void ra_submit_begins() {}
 uint64_t memory_check_capture_seq() { return 0; }
 void memory_check_expect_capture(uint64_t) {}
 TurfActorSnapshot capture_turf_actor() { return {}; }
@@ -716,26 +720,28 @@ def wiring_problems(f):
     loop = inner(f, "for(;;){Jobj;")
     case, idle = inner(loop, "caseJOB_SUBMIT:{"), inner(loop, "if(!have){")
     bh = inner(f, "boolbh_note_waits(")
-    # 1. a queue's state: none erased, replaced or assigned; schedule reads its waiting and p only
+    # 1. a queue's state: none erased, replaced or assigned; schedule reads its waiting and p only (and paused with its value: record_ahead.h's stop for a job)
     if re.search(r"\bqruns(?:\.(?:erase|clear|swap|extract|insert|emplace)\w*\(|\[[^\]]*\](?:\.\w+)?" + WRITE + ")", f) or \
             re.search(r"(?<![\w.>&*])q" + WRITE, sched + resume) or \
-            re.findall(r"(?<![\w.>])q\b(?!\.(?:waiting|p)\b)", sched.replace("for(auto&[queue,q]:qruns)", "", 1)):
+            re.findall(r"(?<![\w.>])q\b(?!\.(?:waiting|p|paused|value)\b)", sched.replace("for(auto&[queue,q]:qruns)", "", 2)):
         p.add(1)
-    # 2. a queue's stopped value: q.value = value at run_submit's stop only; each resume given the submission's own
+    # 2. a queue's stopped value: q.value = value at run_submit's stop, and at submit_job's for a submission not begun (record_ahead.h); each resume given the
+    # submission's own
     writes = re.findall(r"(?<![\w.>])[qs]\.value" + WRITE + r"|(?:\+\+|--)[qs]\.value\b|(?<![\w.>])[qs]\.value(?:\+\+|--)", f)
-    if writes != ["q.value="] or "q.value=value;" not in f or \
+    if writes != ["q.value="] * 2 or "q.p=stop,q.value=value;" not in f or "q.p=nullptr,q.value=value," not in f or \
             "run_submit(handles.data(),(int)handles.size(),q.value,queue," not in resume or \
             "run_submit(s.handles.data(),(int)s.handles.size(),s.value,queue," not in resume:
         p.add(2)
     # 3. a job's handles: none erased, removed or cut
     if re.search(r"\b(?:erase|erase_if|remove|remove_if|unique)\([^;]*\bhandles\b|\bhandles\.(?:erase|pop_back|resize)\(", f):
         p.add(3)
-    # 4. the render thread: each job taken (have only job_wait's) goes to the switch at the loop's top level (one continue,
-    # the idle one's; no return or goto; its breaks the switch's); a job's kind never written; held only as a present while
+    # 4. the render thread: each job taken (have only job_wait's) goes to the switch at the loop's top level (one continue after it is taken,
+    # the idle one's, and one before, record_ahead.h's; no return or goto; its breaks the switch's); a job's kind never written; held only as a present while
     # the CPU's wait is unmet
     if re.search(r"\bj\.kind" + WRITE, f) or len(top_level(loop, "switch(j.kind){")) != 1 or \
             re.findall(r"(?<![\w.>])have" + WRITE, loop) != ["have="] or "have=job_wait(" not in loop or \
-            len(top_level(loop, "if(!have){")) != 1 or loop.count("continue;") != 1 or idle.count("continue;") != 1 or \
+            len(top_level(loop, "if(!have){")) != 1 or loop.count("continue;") != 2 or idle.count("continue;") != 1 or \
+            not loop.split("have=job_wait(")[0].count("if(!present_held&&ra_step())continue;") or \
             re.search(r"\b(?:goto|return)\b", loop) or \
             loop.count("break;") != inner(loop, "switch(j.kind){").count("break;") or \
             f.count("held_present=std::move(j)") != 1 or "if(cpu_wait_unmet()){held_present=std::move(j)," not in loop:
@@ -760,8 +766,8 @@ def wiring_problems(f):
 WIRING_BROKEN = (
     (1, "burst_begin(0);for(;;){", "burst_begin(0);qruns.erase(0);for(;;){"),
     (1, "schedule();burst_end();update_blocked();}", "qruns[0]={};schedule();burst_end();update_blocked();}"),
-    (1, "(q.p)){resume_queue(queue,false);", "(q.p)){q={};resume_queue(queue,false);"),
-    (2, "(q.p)){resume_queue(queue,false);", "(q.p)){q.value=std::max(q.value,burst_value);resume_queue(queue,false);"),
+    (1, "(q.p))){resume_queue(queue,false);", "(q.p))){q={};resume_queue(queue,false);"),
+    (2, "(q.p))){resume_queue(queue,false);", "(q.p))){q.value=std::max(q.value,burst_value);resume_queue(queue,false);"),
     (2, "(int)s.handles.size(),s.value,queue,", "(int)s.handles.size(),std::max(s.value,burst_value),queue,"),
     (2, "q.p=stop,q.value=value;", "q.p=stop,q.value=burst_value;"),
     (3, "q_jobs.push_back(std::move(j));", "std::erase(j.handles,0);q_jobs.push_back(std::move(j));"),

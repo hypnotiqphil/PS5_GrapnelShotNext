@@ -25,7 +25,7 @@ import subprocess
 import sys
 import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # (tests/srccut.py: python -I leaves this folder off the path)
-from srccut import block   # noqa: E402
+from srccut import NOTHING_HELD, block   # noqa: E402
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 ROOT = Path(__file__).resolve().parents[1]
@@ -227,7 +227,7 @@ def main():
     env.pop("RX_VK_WB_SPANS", None)
     with tempfile.TemporaryDirectory(prefix="wb-spans-") as temporary:
         tmp = Path(temporary)
-        (tmp / "wb_spans.inc").write_text(wb, encoding="utf-8")
+        (tmp / "wb_spans.inc").write_text(NOTHING_HELD + wb, encoding="utf-8")
         (tmp / "wb_spans_test.cpp").write_text(HARNESS, encoding="utf-8")
         exe = tmp / ("wb_spans_test" + (".exe" if os.name == "nt" else ""))
         subprocess.run([compiler, "-std=c++20", "-O1", "-w", "-I", str(args.source), "-I", str(tmp),

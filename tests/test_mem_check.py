@@ -378,9 +378,9 @@ def check_source():
     memory = (ROOT / "gpu/vk/vk_memory.cpp").read_text(encoding="utf-8")
     replay = (ROOT / "gpu/vk/vk_replay.cpp").read_text(encoding="utf-8")
     need("vk_memory.cpp", memory, ['static const bool on = env_on("RX_VK_MEM_CHECK");'])
-    need("vk_memory.cpp: memory_capture_submit()", block(memory, "void memory_capture_submit() {"),
+    need("vk_memory.cpp: memory_capture_submit()", block(memory, "void memory_capture_submit(bool signal) {"),
          ["if (mem_check_on()) mem_check_made_seq = c ? (c->check_seq = mem_checker().capture_made()) : 0;"])
-    take = block(memory, "bool memory_take_capture(uint64_t value, uint64_t completed) {")
+    take = block(memory, "bool memory_take_capture(uint64_t value, uint64_t completed, bool ahead) {")
     need("vk_memory.cpp: memory_take_capture()", take, ["if (mem_check_on()) mem_check_take(c.get(), value);"])
     if not take.index("mem_check_take(") < take.index("take_capture(std::move(c)"):
         raise SystemExit("FAIL: vk_memory.cpp: memory_take_capture() tells the check of the take only after it")
@@ -412,7 +412,7 @@ def check_source():
         raise SystemExit("FAIL: vk_memory.cpp: mem_check_sync() keeps the candidate for its verdict before it says its path")
     need("vk_memory.cpp: mem_check_probes_resolve()", block(memory, "void mem_check_probes_resolve() {"),
          ["probes.front().value <= mem_completed", "mem_checker().judged("])
-    take_fn = block(memory, "bool memory_take_capture(uint64_t value, uint64_t completed) {")
+    take_fn = block(memory, "bool memory_take_capture(uint64_t value, uint64_t completed, bool ahead) {")
     if not take_fn.index("capture_late_at_replay(*c);") < take_fn.index("mem_check_take(c.get(), value);"):
         raise SystemExit("FAIL: vk_memory.cpp: the check hears of a take before its late pages are complete")
     work = block(replay, "void submit_memory_work(uint64_t value) {")

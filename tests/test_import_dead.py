@@ -357,10 +357,13 @@ def check_source(memory, replay):
                    "const uint64_t rec = std::max(mem_rec_value, mem_rec_high);", "const bool pressed = imports_pressed();"):
         if needle not in dead:
             return "imports_dead_give_back no longer has: " + needle
-    # (the replay's watermark, past no stopped queue, where vk_replay.cpp moves signaled: a recording's end and a present)
+    # (the replay's watermark, past no stopped queue, where vk_replay.cpp moves signaled: a recording's end, a present, and
+    # the let-go of what was recorded ahead of the game's signal, record_ahead.h)
     if "if (signal) signaled = at, memory_replayed_through(at);" not in block(replay, "void finish_recording(uint64_t value) {"):
         return "finish_recording does not tell vk_memory.cpp how far the replay is whole (memory_replayed_through)"
-    if replay.count("signaled = ") != 3 or \
+    if replay.count("signaled = ") != 4 or \
+            "if (at > signaled) signaled = at, memory_replayed_through(at), last.signal_value = true, last.value = at;" not in \
+            block(replay, "void ra_let_go(bool signalled) {") or \
             "signaled = std::max(signaled, value);\n        memory_replayed_through(signaled);" not in replay:
         return "a present moves signaled without memory_replayed_through, or signaled is moved somewhere else"
     # (fence() is in vk_replay.cpp's unnamed namespace: the accessor after it closes)

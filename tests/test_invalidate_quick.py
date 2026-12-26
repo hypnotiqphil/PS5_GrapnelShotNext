@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # (tests/srccut.py: python -I leaves this folder off the path)
-from srccut import block, between   # noqa: E402
+from srccut import NOTHING_HELD, block, between   # noqa: E402
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 
@@ -97,7 +97,7 @@ def main():
         env.pop(s, None)
     with tempfile.TemporaryDirectory(prefix="invalidate-quick-") as temporary:
         tmp = Path(temporary)
-        for name, text in (("quick_wb.inc", wb), ("quick_vw.inc", vw), ("quick_decide.inc", decide)):
+        for name, text in (("quick_wb.inc", NOTHING_HELD + wb), ("quick_vw.inc", vw), ("quick_decide.inc", decide)):
             (tmp / name).write_text(text + "\n", encoding="utf-8")
         exe = tmp / "invalidate_quick.exe"   # (the name llvm-mingw writes on Windows; any name runs on Linux)
         command = [compiler, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-pthread", "-D_CRT_SECURE_NO_WARNINGS",

@@ -36,7 +36,7 @@ import subprocess
 import tempfile
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # (tests/srccut.py: python -I leaves this folder off the path)
-from srccut import block, between   # noqa: E402
+from srccut import NOTHING_HELD, block, between   # noqa: E402
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 
@@ -207,10 +207,11 @@ int main() {
 
 
 def check_text(text):
-    take = block(text, 'bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed) {')
+    take = block(text, 'bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed, bool ahead = false) {')
     late = block(take, 'if (c->late_value && c->map)')
     for needle in ('uint64_t wait = c->late_value;',
-                   'if (late_defer_on() && c->late_pv.size() == c->late.size()) wait = late_defer_split(*c, deferred, deferred_pv);',
+                   # (ahead: record_ahead.h leaves them to the signal's capture, whatever RX_VK_LATE_DEFER says)
+                   'if ((ahead || late_defer_on()) && c->late_pv.size() == c->late.size()) wait = late_defer_split(*c, deferred, deferred_pv);',
                    'if (wait) {', 'vk_timeline_wait(wait);',
                    'if (d < deferred.size() && deferred[d] == i) { d++; continue; }'):
         if needle not in late:
@@ -229,14 +230,14 @@ def check_text(text):
     if 'for (uint32_t i : deferred) late_index[i] = 1;' not in take or \
             'if ((fixed || !deferred.empty()) && late_index[c->slots[i]]) {' not in take:
         raise SystemExit("take_capture: the texture shadow may read a page left to its reads from the capture's stale copy")
-    make = block(text, 'std::unique_ptr<Capture> capture_make() {')
+    make = block(text, 'std::unique_ptr<Capture> capture_make(bool signal) {')
     if 'c->late.push_back((uint32_t)i), c->late_pv.push_back(pv);' not in make or 'c->late_pv.clear()' not in make:
         raise SystemExit("capture_make: the late pages' write-backs (late_pv) are not kept beside them")
     read = block(text, 'int64_t submitted_read_locked(uint64_t guest, void* dst, uint64_t n) {')
     hook = read.find('if (late_defer_any()) late_defer_cpu_read((uint32_t)page, e.gen, e.slot, b->second.alloc, (uint8_t*)b->second.map);')
     if not 0 <= read.index('if (b == cap_bufs.end() || !b->second.map) continue;') < hook < read.index('std::memcpy('):
         raise SystemExit("submitted_read_locked: the late copy is not taken again before it is read")
-    for head in ('bool memory_read_as_submitted(uint64_t gpu, void* dst, uint64_t n) {',
+    for head in ('bool memory_read_as_submitted(uint64_t gpu, void* dst, uint64_t n, int kind) {',
                  'void memory_read_as_submitted_many(const SubmittedRead* reads, size_t count) {'):
         if 'submitted_read_locked(' not in block(text, head):
             raise SystemExit(head.split('(')[0].split()[-1] + ": its reads of the captures skip submitted_read_locked, and the late "
@@ -254,7 +255,7 @@ def main():
     fixture = (FIXTURE
                .replace('@RANGEWALK@', block(text, 'struct RangeWalk {') + ';')
                .replace('@CAPTURE@', block(text, 'struct Capture {'))
-               .replace('@SECTION@', sect))
+               .replace('@SECTION@', NOTHING_HELD + sect))
     child = fixture[:fixture.index('int main() {')] + CHILD
     env = {k: v for k, v in os.environ.items() if k not in ('RX_VK_LATE_DEFER',)}
     with tempfile.TemporaryDirectory(prefix='late-defer-') as tmp:

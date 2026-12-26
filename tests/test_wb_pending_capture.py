@@ -372,8 +372,8 @@ def main():
             'int rb_plan_mode() {', 'void rb_plan_make(RbPlan& plan, bool keep, bool runs = true) {', 'bool rb_plan_fresh(RbPlan& plan) {',
             'bool rb_plan_same(const RbPlan& x, const RbPlan& y) {', 'const RbPlan& rb_plan_check(const RbPlan& kept, bool fresh, bool runs) {',
             'void rb_plan_log() {')])
-    made = reports(block(text, 'std::unique_ptr<Capture> capture_make() {'))
-    taken = reports(block(text, 'bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed) {'))
+    made = reports(block(text, 'std::unique_ptr<Capture> capture_make(bool signal) {'))
+    taken = reports(block(text, 'bool take_capture(std::unique_ptr<Capture> c, uint64_t value, uint64_t completed, bool ahead = false) {'))
     if not made and not taken:
         raise SystemExit("neither capture_make nor take_capture reports a capture's pages to the shadows (shadow_written)")
     source = FIXTURE.replace('@HELPERS@', helpers).replace('@COLLECT@', collect).replace('@PLAN@', plan).replace('@REFRESH@', refresh).replace('@MAKE@', made).replace('@TAKE@', taken)

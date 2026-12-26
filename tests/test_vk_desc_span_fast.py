@@ -16,7 +16,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from srccut import block  # noqa: E402
+from srccut import NOTHING_HELD, block  # noqa: E402
 from area_settings import SETTINGS_CXX  # noqa: E402
 
 ENV_ON_H = str(Path(__file__).resolve().parents[1] / "gpu" / "vk" / "compat" / "longshot_env.h")
@@ -728,7 +728,8 @@ static uint64_t memory_capture_view() {
     g_cap_view_reads++;
     return g_cap_view;
 }
-static bool memory_read_as_submitted(uint64_t, void* dst, uint64_t n) {
+namespace record_ahead { enum Kind : unsigned char { Search = 0, Exact = 1 }; }
+static bool memory_read_as_submitted(uint64_t, void* dst, uint64_t n, int = 0) {
     std::memset(dst, 0xAA, n);
     return true;
 }
@@ -942,6 +943,7 @@ def build_and_run(cxx, tmp):
     ])
     pages = mem_src[mem_src.index("std::mutex wb_pages_mu;"):mem_src.index("void wb_pages_note(")]
     mem_actual = "\n\n".join([
+        NOTHING_HELD,
         pages,
         block(mem_src, "void wb_pages_note("),
         block(mem_src, "inline uint64_t calc_bind_stamp("),

@@ -38,13 +38,13 @@ def main():
         if test not in f or lock not in f or f.index(test) > f.index(lock):
             raise SystemExit("%s takes dev.present_mu before it knows a submit is held" % name.split("(")[0].split()[-1])
     submit = body(replay, "void submit_recording(")
-    part = body(replay, "void part_submit(const PartSubmit& s) {")
+    part = body(replay, "void part_queue(const PartSubmit& s) {")   # (part_submit: a part's ends, then this; record_ahead.h: this alone, later)
     up = "pend_held.store(true, std::memory_order_release);"
     if replay.count(up) != 2 or up not in submit or up not in part:
-        raise SystemExit("pend_held is raised somewhere else than where submit_recording and part_submit hold a submit")
+        raise SystemExit("pend_held is raised somewhere else than where submit_recording and part_queue hold a submit")
     plock, ppush, praised = (part.index(x) for x in ("std::lock_guard lk(dev.present_mu);", "pend.cbs.push_back(cb[i]);", up))
     if not plock < ppush < praised:
-        raise SystemExit("part_submit: a held part must be in the list, under dev.present_mu, before it is said to be")
+        raise SystemExit("part_queue: a held part must be in the list, under dev.present_mu, before it is said to be")
     wait = body(replay, "static void wait_rec_seq(uint64_t seq, uint64_t timeout_ns, int* ok) {")
     # (the wait's time with it: a submit not made within it is a wait that timed out, and nothing is flushed for it)
     if not 0 <= wait.find("if (!wait_seq_submitted(seq, timeout_ns)) {") < wait.find("queue_flush_for("):
@@ -55,10 +55,13 @@ def main():
         raise SystemExit("a held submit must be in the list, and said to be, under dev.present_mu, before its recording "
                          "can be found and waited for")
     handed = submit.index("return post_part_submit(")
-    if ("if (!batch_on()) map_recording();" not in submit[:lock] or submit.count("map_recording();") != 3 or
+    # (hold: recorded ahead of the game's signal, record_ahead.h. Its recording is put there as its submit is made, ra_let_go)
+    if ("if (!batch_on() && !hold) map_recording();" not in submit[:lock] or submit.count("map_recording();") != 3 or
             "if (seq && batch_on()) map_recording();" not in submit[:handed]):
         raise SystemExit("a recording is put in value_rec / part_rec at another place: a held one before it is in the list?")
-    maps = submit[submit.index("const auto map_recording = [&] {"):lock]
+    if "const auto map_recording = [&] { rec_map_put(rec_open_values, " not in submit[:lock]:
+        raise SystemExit("map_recording is not rec_map_put any more")
+    maps = body(replay, "void rec_map_put(")
     if "value_rec" not in maps or "part_rec.emplace_hint" not in maps or "rec_map_cv.notify_all();" not in maps:
         raise SystemExit("map_recording no longer holds all of the recording's bookkeeping")
     lowered = "pend_held.store(false, std::memory_order_release);"
