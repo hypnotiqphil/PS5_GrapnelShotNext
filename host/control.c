@@ -49,21 +49,19 @@
 #include <time.h>
 #include <unistd.h>
 #endif
-#ifdef __PROSPERO__
-/* (ps5) The control bridge is a PC's tool (a local socket or pipe a test, a script or an agent drives the game through); on
-   the console it is not built: the calls answer as when HOS_CONTROL is unset, and nothing of the server (accept4, the
-   peer's credentials, the debug tools of hos_main.c it drives, which are Windows' and Linux's only) is linked */
-volatile int hos_control_on;
-void hos_control_start(const char *version) { (void)version; }
-int hos_control_input(uint64_t *buttons, int32_t stick[4]) { (void)buttons, (void)stick; return 0; }
-void hos_control_log(const char *line) { (void)line; }
-int hos_control_mem_level(const char *v) { return v && *v ? -1 : 0; }
-int hos_control_serve(const char *path, const HosControlGame *game) { (void)path, (void)game; return 0; }
-int hos_control_adopt(intptr_t h) { (void)h; return 0; }   /* (Longshot 4: a client the builder hands over; none on the console) */
-#else
+/* (Grapnel Shot Next, ps5) On the console the bridge serves a start made from a PC alone (host/posix/ps5_remote.h): its clients are
+   connections the title itself made to that PC, and a shot goes to its client in the reply ("rgb", base64), since the console's disk
+   takes half a minute for a picture. HOS_CONTROL_PICTURES: the same in a test on a PC */
+#if defined(__PROSPERO__) && !defined(HOS_CONTROL_PICTURES)
+#define HOS_CONTROL_PICTURES
+#endif
 
 #define CTL_LINE_MAX 65536            /* a request longer than this is refused (too_long) */
+#ifdef HOS_CONTROL_PICTURES
+#define CTL_OUT_MAX (32u << 20)       /* (two pictures of 2560x1440 in base64) */
+#else
 #define CTL_OUT_MAX (8u << 20)        /* a client that reads nothing while this much waits for it is let go */
+#endif
 #define CTL_CONNS HOS_CONTROL_GAME_CLIENTS
 #define CTL_PENDING 64
 #define CTL_HANDED 64                 /* clients handed and not yet taken by the bridge's thread (past CTL_CONNS: told busy) */
@@ -364,6 +362,9 @@ static struct {
     ctl_mutex mu;     /* inputs, memory requests, shot results: the controller's read and the shot writer take it */
     Input inputs[CTL_INPUTS];
     struct { int token, done, ok; int64_t present; } shots[CTL_PENDING];   /* (by the shot's pending slot; G.mu) */
+#ifdef HOS_CONTROL_PICTURES
+    struct { uint8_t *rgb; unsigned w, h; } pictures[CTL_PENDING];   /* (beside shots) */
+#endif
     int next_group, next_token, shot_count;
     Conn conns[CTL_CONNS];
     int conn_gen;
@@ -1084,6 +1085,28 @@ static void shot_done(void *ctx, int64_t present, int ok) {
         if (G.shots[i].token == token) G.shots[i].done = 1, G.shots[i].ok = ok, G.shots[i].present = present;
     ctl_unlock(&G.mu);
 }
+#ifdef HOS_CONTROL_PICTURES
+static void buf_base64(Buf *b, const uint8_t *p, uint64_t n);
+/* (the renderer's writer thread, before shot_done) the shot's pixels kept for its reply; ctx as shot_done's. 0: not kept (no memory,
+   or its request timed out) */
+int hos_control_pixels(void *ctx, const uint8_t *rgba, unsigned w, unsigned h) {
+    const int token = (int)(intptr_t)ctx;
+    const size_t n = (size_t)w * h;
+    uint8_t *rgb = n ? malloc(n * 3) : NULL;
+    if (!rgb) return 0;
+    for (size_t i = 0; i < n; i++) memcpy(rgb + i * 3, rgba + i * 4, 3);
+    ctl_lock(&G.mu);
+    for (int i = 0; i < CTL_PENDING && rgb; i++)
+        if (G.shots[i].token == token) {
+            free(G.pictures[i].rgb);
+            G.pictures[i].rgb = rgb, G.pictures[i].w = w, G.pictures[i].h = h, rgb = NULL;
+        }
+    ctl_unlock(&G.mu);
+    const int kept = !rgb;
+    free(rgb);
+    return kept;
+}
+#endif
 #ifdef _WIN32
 static int path_absolute(const char *p) { return (p[0] && p[1] == ':') || p[0] == '\\' || p[0] == '/'; }
 #define CTL_SEP '\\'
@@ -1112,6 +1135,10 @@ static void cmd_shot(int ci, const JDoc *d, int req, const char *id) {
     const char *stage = str_arg(d, req, "stage");
     char full[1100], err[300] = "";
     int bad = 0;
+#ifdef HOS_CONTROL_PICTURES
+    if (!stage && !(path && *path)) snprintf(full, sizeof full, "mem:%d", ++G.shot_count);   /* (kept in memory, sent in the reply) */
+    else
+#endif
     if (stage) {
         /* (a staged shot: the client names it shot-<32 hex>.png and moves it; the game writes it in a folder of its own,
            the user folder's temp/, since a confined game is given no right where the client's socket is) */
@@ -1162,9 +1189,26 @@ static int shot_finished(Pending *p, Conn *c, int64_t now) {
     ctl_lock(&G.mu);
     const int done = G.shots[slot].token == p->token && G.shots[slot].done, ok = G.shots[slot].ok;
     const int64_t present = G.shots[slot].present;
+#ifdef HOS_CONTROL_PICTURES
+    uint8_t *rgb = NULL;
+    const unsigned rgb_w = G.pictures[slot].w, rgb_h = G.pictures[slot].h;
+    if (done || now >= p->deadline) rgb = G.pictures[slot].rgb, G.pictures[slot].rgb = NULL;
+#endif
     if (done || now >= p->deadline) G.shots[slot].token = 0;   /* (answered: a late writer finds nothing) */
     ctl_unlock(&G.mu);
     if (!done && now < p->deadline) return 0;
+#ifdef HOS_CONTROL_PICTURES
+    if (done && ok && rgb) {
+        Buf b = {0};
+        reply_start(&b, p->id, 1);
+        buf_printf(&b, ",\"present\":%lld,\"width\":%u,\"height\":%u,\"rgb\":", (long long)present, rgb_w, rgb_h);
+        buf_base64(&b, rgb, (uint64_t)rgb_w * rgb_h * 3);
+        reply_end(c, &b);
+        free(rgb);
+        return 1;
+    }
+    free(rgb);
+#endif
     if (!done) reply_error(c, p->id, "timeout", "no present came in time");
     else if (!ok) reply_error(c, p->id, "failed", "the PNG could not be written to %s", p->path);
     else {
@@ -2599,7 +2643,14 @@ int hos_control_serve(const char *path, const HosControlGame *game) {
     CloseHandle(t);
 #else
     pthread_t t;
-    if (pthread_create(&t, NULL, serve_main, NULL)) return handed_drop(), G.game = NULL, 0;
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+#ifdef __PROSPERO__
+    pthread_attr_setstacksize(&a, 1u << 20);   /* (a title's threads have small stacks unless they say) */
+#endif
+    const int refused = pthread_create(&t, &a, serve_main, NULL);
+    pthread_attr_destroy(&a);
+    if (refused) return handed_drop(), G.game = NULL, 0;
     pthread_detach(t);
 #endif
     hos_control_on = 1;
@@ -2650,6 +2701,14 @@ static void game_log(const char *line) { hos_log("%s", line); }
 void rx_close_asked(void);   /* (rx_backend.c) */
 void hos_close_finish(void);   /* (hos_close.c: the shared close tail, without a window message or restart) */
 static void game_quit(void) {   /* (as the window's close: the pipelines made since the last save kept, then out) */
+#ifdef __PROSPERO__
+    /* (what the game is writing and a save on its way first, then as the start menu's Quit: host/posix/ps5_relaunch.c) */
+    int hos_ps5_quit(void);
+    hos_log("control: closing");
+    hos_close_finish();
+    if (hos_ps5_quit())
+        for (;;) Sleep(100);
+#endif
     rx_close_asked();
     hos_log("control: exiting");
     hos_close_finish();
@@ -2708,10 +2767,23 @@ static HosControlGame game = {
 #ifndef _WIN32
     .key = hos_display_push_key, .pointer = hos_display_pointer,
 #endif
-    .menu_key = hos_vk_note_bridge_key_press, .stage_dir = game_stage_dir, .trace = hos_re_trace,
-    .watch = hos_re_watch,
+    .menu_key = hos_vk_note_bridge_key_press, .stage_dir = game_stage_dir,
+#ifndef __PROSPERO__   /* (a development build's tools: not in the console's) */
+    .trace = hos_re_trace, .watch = hos_re_watch,
+#endif
 };
 
+#ifdef __PROSPERO__
+#include "posix/ps5_remote.h"
+void hos_control_start(const char *version) {   /* (a start made from a PC alone: host/posix/ps5_remote.h) */
+    static char path[700];
+    if (!hos_ps5_remote_on()) return;
+    game.version = version;
+    snprintf(path, sizeof path, "%s/control", hos_ps5_player_root(""));
+    if (!hos_control_serve(path, &game)) hos_log("control: the bridge could not be started: the PC cannot play this start");
+    hos_ps5_remote_link(game_quit);   /* (also without it: the title closes by itself when the PC goes) */
+}
+#else
 void hos_control_start(const char *version) {
     const char *path = getenv("HOS_CONTROL");
     if (!path || !*path) return;
@@ -2723,4 +2795,4 @@ void hos_control_start(const char *version) {
     else hos_log("control: off (HOS_CONTROL=%s could not be served)", path);
 }
 #endif
-#endif   /* (ps5: the bridge, above) */
+#endif

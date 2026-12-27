@@ -78,6 +78,7 @@ int hos_ps5_boot(int argc, char **argv) __attribute__((weak));
    stdio's writes of 16 KiB or more there then go through it, and it outlives the title (a payload sent to the console's
    ELF loader on 127.0.0.1:9021) */
 #include "ps5_broker.h"   /* (and host/posix/ps5_data_folder.h, the data folders' names) */
+#include "ps5_remote.h"   /* (a start made from a PC) */
 #include "ps5_game_file.h"   /* (lot 88: HOOKSHOT_PS5_NUP, the game file on another drive) */
 /* (ps5) main's stage lines: what a console run says first, in klog (prefix [hookshot]), kept here for the boot test's file.
    docs/ps5-port.md and dist/README-console.md list what each says */
@@ -1099,7 +1100,7 @@ static int game_main(int argc, char **argv) {
     if (!hos_user_dir) {   /* (Grapnel Shot Next: the data folder's user/, /data/grapnel-next/user: the working folder is the
                               title's /app0, which a title cannot write) */
         static char data_user[HOS_PATH_CAP];
-        snprintf(data_user, sizeof data_user, "%s/user", hos_ps5_data_root());
+        snprintf(data_user, sizeof data_user, "%s/user", hos_ps5_player_root(hos_ps5_data_root()));   /* (a start made from a PC: its own) */
         hos_user_dir = data_user;
     }
 #endif
@@ -1489,7 +1490,10 @@ int main(int argc, char **argv) {
 #endif
 #ifdef __PROSPERO__
     {
+        char remote_line[900];   /* (a start made from a PC: its own settings first, host/posix/ps5_remote.h) */
+        hos_ps5_remote_take(hos_ps5_data_root(), remote_line, sizeof remote_line);
         const int env = load_longshot_env();
+        if (remote_line[0]) ps5_stage("ps5: stage 4 %s", remote_line);
         ps5_stage(env < 0 ? "ps5: stage 4 settings: no hookshot_env.txt in the data root" :
                             "ps5: stage 4 settings: hookshot_env.txt: %d settings", env);
         /* (lot 80) what stage 3's data root line said of the data folder, again: the settings name the PC the lines go to as

@@ -102,6 +102,7 @@ extern "C" volatile uint64_t hos_ps5_replay_cpus;   // (ps5, lot 66: host/posix/
 #ifdef __PROSPERO__
 extern "C" unsigned long rx_ps5_mesh_draws;   // (host/rx_backend.c: mesh draws recorded, for the stage trail's lines)
 extern "C" void hos_ps5_trail(const char* fmt, ...);
+extern "C" int hos_control_pixels(void* ctx, const uint8_t* rgba, unsigned w, unsigned h);   // (host/control.c: a shot of a start made from a PC)
 // (lot 57: the PS5 driver's waits between draws and their switches, mesa-work/game-sync radv_ps5_waits.h; weak: null with a
 // driver that has none)
 extern "C" unsigned radv_ps5_waits_stats(uint64_t* out, unsigned slots) __attribute__((weak));
@@ -6258,6 +6259,13 @@ void shot_ask_take() {
     const int64_t at = shot_asked.present;
     shot_asked.on = false;
     std::thread([px, a, at, w, h] {
+#ifdef __PROSPERO__
+        // (Grapnel Shot Next: the control bridge keeps it and sends it to its client: the console's disk takes half a minute for one)
+        if (a.path.rfind("mem:", 0) == 0) {
+            a.done(a.ctx, at, hos_control_pixels(a.ctx, px->data(), w, h));
+            return;
+        }
+#endif
         // (through a file of its own and a rename: whoever is told the path never reads half a picture)
         // (and a .part of its own: two shots to one path never write one file at once)
         const std::string part = a.path + "." + std::to_string(at) + ".part";

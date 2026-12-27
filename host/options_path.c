@@ -27,7 +27,8 @@ void hos_options_choose(void) {
     if (game_builder_said("settings", file, sizeof file) <= 0) file[0] = 0;   /* (none said: every setting at its default) */
 #ifdef __PROSPERO__
     const char *hos_ps5_data_root(void);   /* (host/posix/ps5_platform.c: chosen before this, hos_main.c's stage 4) */
-    if (!file[0] && snprintf(file, sizeof file, "%s/settings", hos_ps5_data_root()) < (int)(sizeof file - sizeof "/settings.toml")) {
+    const char *hos_ps5_player_root(const char *data_root);   /* (host/posix/ps5_remote.c: a start made from a PC has its own) */
+    if (!file[0] && snprintf(file, sizeof file, "%s/settings", hos_ps5_player_root(hos_ps5_data_root())) < (int)(sizeof file - sizeof "/settings.toml")) {
         CreateDirectoryA(file, NULL);
         strcat(file, "/settings.toml");
     }

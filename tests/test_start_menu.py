@@ -121,6 +121,7 @@ static int chosen;
 static const char *root, *said;
 static int game_builder_said(const char *k, char *out, size_t cap) { (void)k; if (!*said) return -1; snprintf(out, cap, "%s", said); return 1; }
 const char *hos_ps5_data_root(void) { return root; }
+const char *hos_ps5_player_root(const char *data_root) { return data_root; }   /* (a start made from a PC has another: tests/test_ps5_remote.py) */
 """ + block(options, "void hos_options_choose(void) {") + r"""
 int main(int argc, char **argv) { root = argv[1], said = argv[2]; hos_options_choose(); printf("%s\n", file); return argc - 3; }
 """

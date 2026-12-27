@@ -49,7 +49,7 @@ pub const HOST_LEFT_OUT: [&str; 9] = [
 ];
 
 /// host/posix's files the console compiles: the Win32 calls on POSIX and SDL's display as on Linux, and the console's own.
-pub const POSIX_SOURCES: [&str; 23] = [
+pub const POSIX_SOURCES: [&str; 24] = [
     "win32_posix.c",
     "display_sdl.c",
     "linux_stubs.c",
@@ -73,6 +73,7 @@ pub const POSIX_SOURCES: [&str; 23] = [
     "ps5_tls.c",
     "ps5_gpu_submit.c",
     "ps5_relock.c",
+    "ps5_remote.c",
 ];
 
 /// host/posix/ps5_gpu_submit.c's wraps: the driver's submits and suspend points, made by a thread of their own.

@@ -1434,6 +1434,16 @@ static void read_input(uint64_t *buttons, uint64_t *taps, int32_t stick[4]) {
     void hos_mouse_native_stick(int held);
     /* (longshot) HOS_CONTROL: the control bridge's presses (host/control.c); one that asked to be exclusive keeps the
        player's devices out while it lasts */
+#ifdef __PROSPERO__
+    int hos_ps5_remote_on(void);
+    void hos_ps5_remote_pressed(uint64_t held);
+    if (hos_ps5_remote_on()) {   /* (a start made from a PC: a button of the console's own controller ends it, host/posix/ps5_remote.h) */
+        uint64_t held = 0;
+        int32_t tilt[4] = {0};
+        pads_read(&held, tilt, NULL);
+        hos_ps5_remote_pressed(held);
+    }
+#endif
     const int control_exclusive = hos_control_input(buttons, stick);
     if (control_exclusive) {
         sprint_excluded = 1;
