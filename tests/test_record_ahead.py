@@ -63,6 +63,18 @@ void rules() {
         CHECK((look(a, Exact, 32) == A{1, 0, 0, 0}) && (look(same, Exact, 32) == A{1, 1, 0, 0}) && (look(same, Search, 32) == A{1, 0, 1, 0}));
         CHECK((look(other, Search, 32) == A{1, 0, 0, 1}) && (look(same, Search, kSearchMost + 8) == A{1, 1, 0, 0}));
     }
+    {   // a look for the renderer's own use (the scene's camera): an older one is counted and is no difference, however long it is; read for something else too, it is one
+        const auto told = [&](Kind first, Kind then) {
+            Reads r;
+            Reads::Found f;
+            const Page was(560, 1), now(560, 2);
+            r.keep(kPage, was.data(), 560, first, false, false), r.keep(kPage, was.data(), 560, then, false, false);
+            r.compare(f, [&](const Reads::One&) { return now.data(); }, [](uint64_t) { return 0; });
+            return std::array<int64_t, 3>{f.glances, f.exact, (int64_t)f.diffs.size()};
+        };
+        using B = std::array<int64_t, 3>;
+        CHECK((told(Glance, Glance) == B{1, 0, 0}) && (told(Glance, Exact) == B{0, 1, 1}) && (told(Exact, Glance) == B{0, 1, 1}) && (told(Exact, Exact) == B{0, 1, 1}));
+    }
     {   // the same bytes read again and again are kept once, others are not; what does not fit is counted
         Reads r;
         uint32_t v = 1;

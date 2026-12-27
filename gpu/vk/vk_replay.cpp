@@ -1330,7 +1330,7 @@ std::atomic<uint64_t> ra_signaller{0};   // (the thread the signals come from)
 std::mutex ra_mu;
 std::condition_variable ra_cv;      // (what was held went)
 struct {   // (the log's, every 600 presents: ra_log)
-    std::atomic<int64_t> frames, parts, draws, steps, pauses, ns, go_ns, late_ns, late_max, asked, unsignalled, looked, exact, pools, searches, unsure, wrong;
+    std::atomic<int64_t> frames, parts, draws, steps, pauses, ns, go_ns, late_ns, late_max, asked, unsignalled, looked, exact, pools, searches, unsure, wrong, glances;
 } ra_st;
 HeldCounts ra_mem;   // (replay_mu)
 bool ra_enough();     // (below, with the render thread's jobs)
@@ -9486,7 +9486,7 @@ void ra_look() {
         helps = memory_ahead_learn(f);
         memory_ahead_forget(ra_mem);
     }
-    ra_st.looked += f.compared, ra_st.exact += f.exact, ra_st.pools += f.pools, ra_st.searches += f.searches, ra_st.unsure += f.unsure;
+    ra_st.looked += f.compared, ra_st.exact += f.exact, ra_st.pools += f.pools, ra_st.searches += f.searches, ra_st.unsure += f.unsure, ra_st.glances += f.glances;
     if (!(f.exact + f.pools)) return ra_trust.fine();
     ra_st.wrong++;
     const int64_t rest = helps ? 0 : ra_trust.wrong(bh_now());
@@ -9520,11 +9520,11 @@ void ra_log(double frames) {
     logf("vk: recorded ahead of the game's signal (%.0f presents): %lld frames, in each %.2f ms, %.0f draws and %.1f parts before it (%.1f goes, %.1f stops for a job); "
          "let go %.2f ms after the signal (%.2f at most), in %.2f ms; %lld without it, %lld of them for a thread of the game's; reads %.0f a frame, %.0f of them apart, "
          "%.0f compared, %lld with other bytes in the same pools, %lld written again by then; CHANGED %lld and %lld other pools in %lld frames; %lld left out; %.1f writes kept a frame, %.1f late pages "
-         "left to the signal; %lld pages read later since, %.2f waits a frame for it, %.2f ms", frames, (long long)n, ra_st.ns.exchange(0) / 1e6 / by, ra_st.draws.exchange(0) / by, ra_st.parts.exchange(0) / by, ra_st.steps.exchange(0) / by,
+         "left to the signal; %lld pages read later since, %.2f waits a frame for it, %.2f ms; %lld looks at an older camera", frames, (long long)n, ra_st.ns.exchange(0) / 1e6 / by, ra_st.draws.exchange(0) / by, ra_st.parts.exchange(0) / by, ra_st.steps.exchange(0) / by,
          ra_st.pauses.exchange(0) / by, late / 1e6 / by, ra_st.late_max.exchange(0) / 1e6, ra_st.go_ns.exchange(0) / 1e6 / by, (long long)ra_st.unsignalled.exchange(0),
          (long long)ra_st.asked.exchange(0), m.reads / by, m.reads_apart / by, ra_st.looked.exchange(0) / by, (long long)ra_st.searches.exchange(0), (long long)ra_st.unsure.exchange(0),
          (long long)ra_st.exact.exchange(0), (long long)ra_st.pools.exchange(0), (long long)ra_st.wrong.exchange(0), (long long)m.reads_left_out, m.writes / by, m.late / by,
-         (long long)m.learned, m.waits / by, m.waits_ns / 1e6 / by);
+         (long long)m.learned, m.waits / by, m.waits_ns / 1e6 / by, (long long)ra_st.glances.exchange(0));
 }
 
 int presents_ahead() {   // (RX_VK_PRESENTS_AHEAD=<n>: how many presents the game may hand over ahead of the replay; 1)

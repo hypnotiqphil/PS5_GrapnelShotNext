@@ -484,7 +484,7 @@ void memory_note_texture_upload(uint64_t guest, uint64_t size);
 bool memory_has_shadow(uint64_t guest, uint64_t n);
 /// A read of guest memory by the replay as the submission being recorded had it: the pages a kept capture holds from
 /// there (the game writes several submits ahead of the replay), the rest from guest memory. False when unreadable
-/// kind: what for, record_ahead::Kind (0, Search: a small buffer searched for pointers; 1, Exact)
+/// kind: what for, record_ahead::Kind (0, Search: a small buffer searched for pointers; 1, Exact; 2, Glance: one a frame older does no harm)
 bool memory_read_as_submitted(uint64_t gpu, void* dst, uint64_t n, int kind = 0);
 /// memory_read_as_submitted, Exact, for a read the caller lays `over` over next: what guest memory holds there does not matter (record_ahead.h, Cover)
 bool memory_read_under(uint64_t gpu, void* dst, uint64_t n, record_ahead::Cover& over);

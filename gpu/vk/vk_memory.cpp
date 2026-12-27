@@ -2902,7 +2902,7 @@ namespace {
 /// (held_now) n bytes read into dst from gpu, as guest memory or a capture has them: kept for memory_ahead_look, then what the held work wrote there laid over
 /// them. A page read from its capture never had such a write in it, so there they stay (live: guest memory itself was read)
 void held_read(uint64_t gpu, void* dst, uint64_t n, int kind, bool live) {
-    if (n > record_ahead::kSearchMost) kind = record_ahead::Exact;
+    if (n > record_ahead::kSearchMost && kind != record_ahead::Glance) kind = record_ahead::Exact;
     for (uint64_t at = 0; at < n;) {
         const uint64_t a = gpu + at, k = std::min<uint64_t>(n - at, 4096 - (a & 4095));
         const uint64_t guest = a < (1ull << 40) ? a : host->gpu_guest(a), page = guest >> kPageShift;

@@ -72,8 +72,11 @@ private:
 };
 
 /// What a read was for: Exact, any other byte is a difference; Search, a small buffer read for the pointers in it, to bind the pools they point into
-/// (vk_bank.cpp pointer_table), or an indirect dispatch's counts, which the GPU puts right itself (vk_draw.cpp grid_patch): only another pool is one
-enum Kind : uint8_t { Search = 0, Exact = 1 };
+/// (vk_bank.cpp pointer_table), or an indirect dispatch's counts, which the GPU puts right itself (vk_draw.cpp grid_patch): only another pool is one.
+/// Glance, a look for the renderer's own use, where a value a frame older does no harm: the scene's camera, for an upscaler's history (vk_temporal.cpp). Counted, no
+/// difference. (On the PS5, 27/12/2026, with MAKO: the game writes the camera later than usual in the frame a change of place begins with, so each one had nothing
+/// recorded ahead for 10 to 320 s)
+enum Kind : uint8_t { Search = 0, Exact = 1, Glance = 2 };
 constexpr uint32_t kSearchMost = 0x100;   // (a longer read is Exact, whatever it says)
 
 /// Two reads of the same small buffer: whether the pointers in them name the same pools. pool_of(v): where the pool holding that address begins, 0 for a word
@@ -127,7 +130,7 @@ public:
     struct One { uint64_t guest; uint32_t n, at; Kind kind; bool pending, captured, other; uint32_t off, now; };   // (other: it differs, from off on, where memory has now)
     /// A read that would have been another at the signal: from byte off on; the four bytes there as they were read, and as they are
     struct Diff { uint64_t guest; uint32_t n, off, was, now; bool pending; };
-    struct Found { int64_t compared = 0, exact = 0, searches = 0, pools = 0, unsure = 0; std::vector<Diff> diffs; };   // (exact, pools: real differences)
+    struct Found { int64_t compared = 0, exact = 0, searches = 0, pools = 0, unsure = 0, glances = 0; std::vector<Diff> diffs; };   // (exact, pools: real differences)
     /// [guest, guest + n) read, within one page. pending: the GPU may still write that page for the frame before. captured: from a capture's copy, which stands at the
     /// signal too, whatever the GPU has written to the page itself, unless the signal's own capture has the page
     void keep(uint64_t guest, const void* src, uint32_t n, Kind kind, bool pending, bool captured) {
@@ -136,7 +139,8 @@ public:
         if (slot < list_.size()) {
             One& o = list_[slot];
             if (o.guest == guest && o.n == n && !std::memcmp(bytes_.data() + o.at, src, n)) {
-                o.kind = std::max(o.kind, kind), o.pending |= pending, o.captured &= captured;
+                o.kind = o.kind == Glance ? kind : kind == Glance ? o.kind : std::max(o.kind, kind);   // (the strictest of what it was for)
+                o.pending |= pending, o.captured &= captured;
                 return;
             }
         }
@@ -173,6 +177,10 @@ public:
                 if (o.other) first_other(o, b);
             }
             if (!o.other) continue;
+            if (o.kind == Glance) {
+                f.glances++;
+                continue;
+            }
             (o.kind == Search && o.n <= kSearchMost ? f.pools : f.exact)++;
             f.diffs.push_back({o.guest, o.n, o.off, word(bytes_.data() + o.at, o.off, o.n), o.now, o.pending});
         }
