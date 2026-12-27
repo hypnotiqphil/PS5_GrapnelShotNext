@@ -1143,7 +1143,7 @@ static void cmd_shot(int ci, const JDoc *d, int req, const char *id) {
         /* (a staged shot: the client names it shot-<32 hex>.png and moves it; the game writes it in a folder of its own,
            the user folder's temp/, since a confined game is given no right where the client's socket is) */
         int good = strlen(stage) == 41 && !strncmp(stage, "shot-", 5) && !strcmp(stage + 37, ".png");
-        for (int i = 5; good && i < 37; i++) good = isxdigit((unsigned char)stage[i]) && !isupper((unsigned char)stage[i]);
+        for (int i = 5; good && i < 37; i++) good = isxdigit((unsigned char)stage[i]) && !(stage[i] >= 'A' && stage[i] <= 'F');   /* (no isupper: the console's build asks for no call it did not have) */
         if (!good) return reply_error(c, id, "bad_request", "stage: shot-<32 hex>.png");
         const char *dir = G.game->stage_dir ? G.game->stage_dir() : NULL;
         if (dir && *dir) snprintf(full, sizeof full, "%.1000s%c%s", dir, CTL_SEP, stage);
