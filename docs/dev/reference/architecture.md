@@ -297,6 +297,11 @@ and reads the game's memory when it always did. What the recording itself read o
 its own writes there and the marks of the GPU's are kept until then, and a game's thread that needs the renderer has the
 held work go first. It needs the render thread and buffers without VRAM mirrors.
 
+The GPU still runs frame k-1 while the recording reads. What it writes several times a frame (the HUD's matrix, updated in
+the stream for each of its draws) is then read half-way: that is no harm where the stream's own updates are laid over it,
+and only the rest of such a read is compared. A page where a read would have been another at the signal is waited for from
+then on, as `G(k-1)` was; a change no wait cures is the game's own, and costs a rest of 10 s, twice as long each time.
+
 ### The waits
 
 | Wait | Where | Why |

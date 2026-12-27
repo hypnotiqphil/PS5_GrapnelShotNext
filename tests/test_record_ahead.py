@@ -1,6 +1,7 @@
 """(ps5, Grapnel Shot Next) RX_VK_RECORD_AHEAD, gpu/vk/record_ahead.h: a frame's work recorded before the game's signal for it. The rules one by one, then a model
 of the game, the GPU's write-backs and the replay over some thousand made-up frames: whatever the recording read early is what it would have read at the signal,
-or the look at the signal says so, and it says nothing else.
+or the look at the signal says so, and it says nothing else: not of bytes the stream lays its own updates over, whatever the GPU wrote there (on the PS5 the HUD's
+matrix was told so in every frame, 26/12/2026). A page that was told is waited for from then on, and is then told only for what the game itself writes there.
 
 python -I -B tests/test_record_ahead.py [--cxx g++]"""
 import argparse
@@ -16,6 +17,7 @@ SOURCE = r'''
 #include <cstdio>
 #include <map>
 #include <random>
+#include <set>
 #include <string>
 using namespace mkwvk::record_ahead;
 int fails;
@@ -53,7 +55,7 @@ void rules() {
             Reads::Found f;
             Page was(n, 0), now(n, 0);
             std::memcpy(was.data(), a, 32), std::memcpy(now.data(), b, 32);
-            r.keep(kPage, was.data(), n, kind, false);
+            r.keep(kPage, was.data(), n, kind, false, false);
             r.compare(f, [&](const Reads::One&) { return now.data(); }, pool);
             return std::array<int64_t, 4>{f.compared, f.exact, f.searches, f.pools};
         };
@@ -64,20 +66,88 @@ void rules() {
     {   // the same bytes read again and again are kept once, others are not; what does not fit is counted
         Reads r;
         uint32_t v = 1;
-        for (int i = 0; i < 100; i++) r.keep(kPage + 64, &v, 4, Search, false);
+        for (int i = 0; i < 100; i++) r.keep(kPage + 64, &v, 4, Search, false, true);
         CHECK(r.size() == 1 && r.kept() == 100);
-        r.keep(kPage + 64, &v, 4, Exact, true);
+        r.keep(kPage + 64, &v, 4, Exact, true, true);
         Reads::Found f;
         uint32_t now = 2;
         r.compare(f, [&](const Reads::One& o) { CHECK(o.kind == Exact && o.pending); return (const uint8_t*)&now; }, [](uint64_t) { return 0; });
-        CHECK(r.size() == 1 && f.exact == 1 && f.first == kPage + 64 && f.first_n == 4);
-        v = 3, r.keep(kPage + 64, &v, 4, Exact, false);
+        CHECK(r.size() == 1 && f.exact == 1 && f.diffs.size() == 1 && f.diffs[0].guest == kPage + 64 && f.diffs[0].n == 4 && !f.diffs[0].off);
+        CHECK(f.diffs[0].was == 1 && f.diffs[0].now == 2 && f.diffs[0].pending);
+        v = 3, r.keep(kPage + 64, &v, 4, Exact, false, false);
         CHECK(r.size() == 2);
+        {   // a capture's copy stands at the signal: guest memory is not asked, unless the same bytes were read there too
+            const auto told = [&](bool then) {
+                Reads c;
+                Reads::Found g;
+                c.keep(kPage + 64, &v, 4, Exact, true, true);
+                if (then) c.keep(kPage + 64, &v, 4, Search, false, false);
+                c.look(true, [&](const Reads::One&) { return (const uint8_t*)&now; }, [](uint64_t) { return 0; }, [](const Reads::One&) { return false; });
+                c.compare(g, [](const Reads::One&) { return (const uint8_t*)nullptr; }, [](uint64_t) { return 0; });
+                return g.exact;
+            };
+            CHECK(told(false) == 0 && told(true) == 1);
+        }
         Page big(kPage, 1);
-        for (uint64_t i = 0; i < Reads::kMostBytes / kPage + 10; i++) r.keep(i * kPage, big.data(), kPage, Exact, false);
+        for (uint64_t i = 0; i < Reads::kMostBytes / kPage + 10; i++) r.keep(i * kPage, big.data(), kPage, Exact, false, false);
         CHECK(r.left_out() > 0 && r.left_out() < 20);
         r.clear();
         CHECK(!r.size() && !r.kept() && !r.left_out());
+    }
+    {   // where a read differs: the first four bytes that do, the last ones of it too
+        uint8_t was[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, now[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+        for (int i = 9; i >= 0; i--) {
+            now[i] ^= 0x80;
+            Reads r;
+            Reads::Found f;
+            r.keep(kPage, was, 10, Exact, false, false);
+            r.look(true, [&](const Reads::One&) { return now; }, [](uint64_t) { return 0; }, [](const Reads::One&) { return false; });
+            r.compare(f, [](const Reads::One&) { return (const uint8_t*)nullptr; }, [](uint64_t) { return 0; });
+            uint32_t a = 0, c = 0;
+            const uint32_t off = i / 4 * 4;
+            std::memcpy(&a, was + off, std::min(4u, 10 - off)), std::memcpy(&c, now + off, std::min(4u, 10 - off));
+            CHECK(f.exact == 1 && f.diffs.size() == 1 && f.diffs[0].off == off && f.diffs[0].was == a && f.diffs[0].now == c && !f.diffs[0].pending);
+        }
+    }
+    {   // what lies over a read, against a byte by byte count
+        std::mt19937 rng(5);
+        for (int round = 0; round < 3000; round++) {
+            Cover c;
+            std::array<bool, 80> over{};
+            for (int i = 0, n = rng() % 9; i < n; i++) {
+                const uint64_t lo = rng() % 80, hi = std::min<uint64_t>(80, lo + rng() % 20);
+                c.add(1000 + lo, 1000 + hi);
+                for (uint64_t k = lo; k < hi; k++) over[k] = true;
+            }
+            if (rng() % 8 == 0) c.add(1010, 1005);   // (nothing)
+            const uint64_t lo = rng() % 80, hi = lo + rng() % (81 - lo);
+            uint64_t at = lo;
+            c.outside(1000 + lo, 1000 + hi, [&](uint64_t a, uint64_t z) {
+                CHECK(a < z && a >= 1000 + at && z <= 1000 + hi);
+                for (; at < a - 1000; at++) CHECK(over[at]);
+                for (; at < z - 1000; at++) CHECK(!over[at]);
+            });
+            for (; at < hi; at++) CHECK(over[at]);
+            c.clear();
+            int whole = 0;
+            c.outside(5, 9, [&](uint64_t a, uint64_t z) { whole += a == 5 && z == 9; });
+            CHECK(whole == 1);
+        }
+    }
+    {   // the pages read too early: the GPU's write there is waited for, then all of its work, then no wait helps; the game's own change once is none
+        Learned l;
+        using D = std::vector<Reads::Diff>;
+        const auto at = [](uint64_t page, bool gpu) { return D{{page * kPage + 8, 4, 0, 1, 2, gpu}, {page * kPage + 80, 4, 0, 1, 2, gpu}}; };
+        CHECK(!l.size() && l.of(3) == Learned::No && l.add({}) && l.add(at(3, true)) && l.size() == 1 && l.waits() == 1 && l.of(3) == Learned::Write);
+        CHECK(l.add(at(3, true)) && l.of(3) == Learned::All && l.waits() == 1 && !l.add(at(3, true)) && !l.add(at(3, false)) && l.of(3) == Learned::All);
+        CHECK(!l.add(at(5, false)) && l.of(5) == Learned::Once && l.waits() == 1 && l.add(at(5, false)) && l.of(5) == Learned::All && l.waits() == 2 && !l.add(at(5, false)));
+        CHECK(!l.add(at(7, false)) && l.add(at(7, true)) && l.of(7) == Learned::Write && l.waits() == 3 && l.of(4) == Learned::No);
+        D two = at(9, true);
+        for (const auto& d : at(10, false)) two.push_back(d);
+        CHECK(!l.add(two) && l.of(9) == Learned::Write && l.of(10) == Learned::Once);
+        for (uint64_t p = 100; l.size() < Learned::kMost; p++) CHECK(l.add(at(p, true)));
+        CHECK(l.add(at(98, true)) && l.of(98) == Learned::Write && l.of(10) == Learned::No && l.size() == Learned::kMost);   // (in the place of one told once)
+        CHECK(!l.add(at(99, true)) && l.of(99) == Learned::No && l.of(9) == Learned::Write);
     }
     {   // the late pages come with the signal's, once, in order, and are forgotten
         LatePages l;
@@ -109,24 +179,31 @@ void rules() {
         for (int i = 0; i < 20; i++) p.now(true, true, true);
         CHECK(p.now(true, false, false));   // (the pass has ended meanwhile)
     }
-    {   // the trust
+    {   // the trust: rests, each twice as long up to a point; forgotten after a good stretch
         Trust t;
         const int64_t s = 1'000'000'000;
-        CHECK(t.on(0) && !t.lost());
+        CHECK(t.on(0));
         t.rest(10 * s);
         CHECK(!t.on(11 * s) && t.on(12 * s));
         t.rest(12 * s);
         CHECK(!t.on(15 * s) && t.on(16 * s));
         for (int i = 0; i < 10; i++) t.rest(20 * s);
-        CHECK(!t.on(83 * s) && t.on(84 * s) && !t.lost());
+        CHECK(!t.on(83 * s) && t.on(84 * s));
         int64_t now = 100 * s;
-        for (int i = 0; i < Trust::kMostWrong; i++) {
-            const bool last = t.wrong(now);
-            CHECK(last == (i == Trust::kMostWrong - 1) && !t.on(now + s));
-            now += 10'000 * s;
-            CHECK(t.on(now) == !last);
+        for (const int64_t want : {10, 20, 40, 80, 160, 320, 320, 320}) {
+            CHECK(t.wrong(now) == want * s && !t.on(now + want * s - 1) && t.on(now + want * s));
+            now += 1000 * s;
         }
-        CHECK(t.lost());
+        for (int i = 0; i < Trust::kForgive - 1; i++) t.fine();
+        CHECK(t.wrong(now) == 320 * s);   // (one frame short of it, and the count begins again)
+        now += 1000 * s;
+        for (int i = 0; i < Trust::kForgive - 1; i++) t.fine();
+        t.rest(now);
+        CHECK(!t.on(now + 63 * s) && t.on(now + 64 * s));
+        now += 1000 * s;
+        for (int i = 0; i < Trust::kForgive; i++) t.fine();
+        t.rest(now);
+        CHECK(!t.on(now + s) && t.on(now + 2 * s) && t.wrong(now) == 10 * s);
     }
     CHECK(kHeldFull + 3 < kMostHeld && kMostHeld < 48 - 12);
 }
@@ -137,8 +214,13 @@ struct Model {
     std::mt19937 rng;
     std::vector<Page> mem = std::vector<Page>(kPages, Page(kPage, 0));
     std::vector<bool> mark = std::vector<bool>(kPages, false);   // (written by the game since a capture last looked)
-    int64_t frames = 0, changed = 0, told = 0, unsure = 0, reads = 0;
-    explicit Model(uint32_t seed) : rng(seed) {}
+    int64_t frames = 0, changed = 0, told = 0, unsure = 0, reads = 0, under = 0, gpus = 0;   // (gpus: reads told where the GPU alone had written since)
+    const bool learns;   // (pages that were told are waited for from then on)
+    Learned learned;
+    int often[4];   // (the pages the GPU writes most of the time)
+    explicit Model(uint32_t seed) : rng(seed), learns(seed % 2) {
+        for (int& p : often) p = r(kPages);
+    }
     uint32_t r(uint32_t n) { return rng() % n; }
     void put(int page, uint32_t at, const uint8_t* b, uint32_t n) { std::memcpy(mem[page].data() + at, b, n); }
     /// The game writes some pages; how often other bytes than there were: real
@@ -163,39 +245,54 @@ struct Model {
         for (uint32_t p : pages) c[p] = mem[p];
         return c;
     }
-    struct Read { int page; uint32_t at, n; Kind kind; std::vector<uint8_t> early; bool live; };
+    struct Read { int page; uint32_t at, n; Kind kind; std::vector<uint8_t> early; bool live; std::vector<bool> over; };   // (over: the stream's own updates come there)
+    static bool same(const Read& d, const uint8_t* b) {
+        for (uint32_t i = 0; i < d.n; i++)
+            if (!d.over[i] && b[i] != d.early[i]) return false;
+        return true;
+    }
     struct Op { bool write; Read read; uint32_t w_at = 0; int w_page = 0; std::vector<uint8_t> bytes; };
 
     void frame() {
         frames++;
         // the GPU writes the frame before's results into these, somewhere between now and the end of the game's wait
         std::map<int, std::vector<std::pair<uint32_t, uint8_t>>> gpu;
+        std::set<int> known;   // (those of its pages the captures know of: the others are noted after them)
         for (int i = 0, n = r(5); i < n; i++) {
-            auto& g = gpu[r(kPages)];
+            const int page = r(4) ? often[r(4)] : r(kPages);
+            auto& g = gpu[page];
+            if (r(4)) known.insert(page);
             for (int k = 0; k < 40; k++) g.push_back({r(kPage), r(4) ? (uint8_t)0 : (uint8_t)rng()});
         }
         game(6, 0.3);
         // the submits: their captures (a page the GPU still writes is late)
         LatePages late;
+        std::set<int> stale;   // (the late ones: copied before the GPU was done with them)
         Capture was;
         for (int s = 0; s < 3; s++) {
             const auto pages = scan();
             for (uint32_t p : pages)
-                if (gpu.count(p)) late.add(p);
+                if (known.count(p)) late.add(p), stale.insert(p);
             for (auto& [p, b] : take(pages)) was[p] = b;
             game(1, 0.3);
         }
         for (int i = kSmall; i < kPages; i++) mark[i] = false;   // (the submit's own collection)
-        for (uint32_t p : scan()) was[p] = mem[p], gpu.count(p) ? late.add(p) : void();
+        for (uint32_t p : scan()) was[p] = mem[p], known.count(p) ? (late.add(p), (void)stale.insert(p)) : void();
         // recorded ahead: reads and writes, the GPU's results landing in between
         Reads kept;
         Writes writes;
         std::vector<Op> ops;
         const int n = 60, land = r(n);
-        for (int i = 0; i < n; i++) {
-            if (i == land)
+        bool landed = false;
+        const auto done = [&] {
+            if (!landed)
                 for (auto& [p, g] : gpu)
                     for (auto& [at, v] : g) mem[p][at] = v;
+            landed = true;
+        };
+        std::set<int> waited;
+        for (int i = 0; i < n; i++) {
+            if (i == land) done();
             Op o;
             o.write = r(8) == 0;
             const int page = r(kPages);
@@ -205,18 +302,40 @@ struct Model {
                 for (auto& b : o.bytes) b = (uint8_t)rng();
                 writes.keep(0, page * kPage + at, o.bytes.data(), len);
             } else {
+                if (learned.of(page) >= Learned::Write) {   // (told before: the GPU is waited for, and a late copy taken again)
+                    done(), waited.insert(page);
+                    if (stale.erase(page)) was[page] = mem[page];
+                }
                 Read& d = o.read;
-                d = {page, at, len, r(2) ? Exact : Search, std::vector<uint8_t>(len), !was.count(page)};
+                d = {page, at, len, r(2) ? Exact : Search, std::vector<uint8_t>(len), !was.count(page), std::vector<bool>(len)};
                 std::memcpy(d.early.data(), (d.live ? mem[page] : was[page]).data() + at, len);
-                kept.keep(page * kPage + at, d.early.data(), len, d.kind, gpu.count(page) != 0);
+                Cover over;
+                if (r(3) == 0) {
+                    d.kind = Exact;
+                    for (int k = 0, m = 1 + r(3); k < m; k++) {
+                        const uint32_t lo = r(len), hi = lo + r(len - lo + 1);
+                        over.add(lo, hi);
+                        for (uint32_t x = lo; x < hi; x++) d.over[x] = true;
+                    }
+                }
+                over.outside(0, len, [&](uint64_t lo, uint64_t hi) {
+                    kept.keep(page * kPage + at + lo, d.early.data() + lo, (uint32_t)(hi - lo), d.kind, gpu.count(page) != 0, !d.live);
+                });
                 if (d.live) writes.over(page * kPage + at, d.early.data(), len);
             }
             ops.push_back(std::move(o));
         }
         // the end of the game's wait: the last of the frame's data, mostly the same bytes again; the signal, its capture with the late pages
+        done();
         game(8, r(3) ? 0.0 : 0.02);
         const auto scanned = scan();
-        const Capture now = take(late.with(scanned.data(), (int64_t)scanned.size()));
+        std::set<int> games(scanned.begin(), scanned.end());
+        for (int i = kSmall; i < kPages; i++)
+            if (mark[i]) games.insert(i);
+        Capture now = take(late.with(scanned.data(), (int64_t)scanned.size()));
+        std::set<int> lost;   // (written, but the capture could not copy them: guest memory is read there from now on)
+        for (uint32_t p : scanned)
+            if (r(60) == 0) now.erase(p), lost.insert(p);
         CHECK(late.empty());
         // what the recording would have read there: the newest capture's page, else guest memory; its own writes over what was no capture's
         Writes own;
@@ -230,10 +349,13 @@ struct Model {
             reads++;
             const auto c = now.find(d.page);
             const auto s = was.find(d.page);
-            const Page& p = c != now.end() ? c->second : s != was.end() ? s->second : mem[d.page];
+            const Page& p = c != now.end() ? c->second : s != was.end() && !lost.count(d.page) ? s->second : mem[d.page];
             std::vector<uint8_t> b(p.begin() + d.at, p.begin() + d.at + d.n);
             if (d.live) own.over(d.page * kPage + d.at, b.data(), d.n);
-            if (b == d.early) continue;
+            if (same(d, b.data())) {
+                under += b != d.early;
+                continue;
+            }
             differs = true;
             unsafe |= c == now.end() && d.page >= kSmall && !gpu.count(d.page);   // (a pool no capture has: only every so many frames looked at)
         }
@@ -248,11 +370,18 @@ struct Model {
         writes.each([&](uint64_t, const uint8_t*, uint32_t) {});
         Reads::Found f;
         kept.compare(f, [&](const Reads::One& o) -> const uint8_t* {
-            const auto c = now.find((uint32_t)(o.guest / kPage));
-            return c == now.end() ? nullptr : c->second.data() + o.guest % kPage;
+            const int page = (int)(o.guest / kPage);
+            const auto c = now.find(page);
+            return c != now.end() ? c->second.data() + o.guest % kPage : lost.count(page) ? mem[page].data() + o.guest % kPage : nullptr;
         }, pool);
-        CHECK(!kept.left_out() && !f.searches);
+        CHECK(!kept.left_out() && !f.searches && (int64_t)f.diffs.size() == f.exact + f.pools);
         const bool said = f.exact + f.pools > 0;
+        for (const Reads::Diff& d : f.diffs) {   // (a page waited for: only the game itself can have written there since)
+            const int page = (int)(d.guest / kPage);
+            CHECK(!waited.count(page) || games.count(page));
+            gpus += !games.count(page);
+        }
+        if (learns) learned.add(f.diffs);
         changed += differs, told += said, unsure += f.unsure;
         // whatever differs is told, unless the game has written there again by then, or no capture and no look has the page
         if (differs && !said && !f.unsure) CHECK(unsafe && !all);
@@ -263,10 +392,9 @@ struct Model {
                 if (o.write) continue;
                 const Read& d = o.read;
                 const auto c = now.find(d.page);
-                Page base = c != now.end() ? c->second : at_signal[d.page];
-                std::vector<uint8_t> early(d.n);
-                std::memcpy(early.data(), d.early.data(), d.n);
-                real |= std::memcmp(base.data() + d.at, early.data(), d.n) != 0;
+                if (c == now.end() && !d.live && !lost.count(d.page)) continue;   // (a capture's copy: the same one)
+                const Page base = c != now.end() ? c->second : lost.count(d.page) ? mem[d.page] : at_signal[d.page];
+                real |= !same(d, base.data() + d.at);
             }
             CHECK(real);
         }
@@ -275,15 +403,16 @@ struct Model {
 
 int main() {
     rules();
-    int64_t frames = 0, changed = 0, told = 0, unsure = 0, reads = 0;
-    for (uint32_t seed = 1; seed <= 200; seed++) {
+    int64_t frames = 0, changed = 0, told = 0, unsure = 0, reads = 0, under = 0, gpus[2] = {};
+    for (uint32_t seed = 1; seed <= 40; seed++) {
         Model m(seed);
-        for (int i = 0; i < 40; i++) m.frame();
-        frames += m.frames, changed += m.changed, told += m.told, unsure += m.unsure, reads += m.reads;
+        for (int i = 0; i < 200; i++) m.frame();
+        frames += m.frames, changed += m.changed, told += m.told, unsure += m.unsure, reads += m.reads, under += m.under, gpus[m.learns] += m.gpus;
     }
-    std::printf("%lld frames, %lld reads; %lld frames with a read that would have been another at the signal, %lld told, %lld reads not sure\n", (long long)frames,
-                (long long)reads, (long long)changed, (long long)told, (long long)unsure);
-    CHECK(changed > frames / 50 && told > changed / 2 && changed < frames);
+    std::printf("%lld frames, %lld reads; %lld frames with a read that would have been another at the signal, %lld told, %lld reads not sure; %lld reads "
+                "differed only under the stream's own updates, none told; told for what the GPU alone had written: %lld reads, %lld where such pages are waited for from then on\n", (long long)frames, (long long)reads, (long long)changed,
+                (long long)told, (long long)unsure, (long long)under, (long long)gpus[0], (long long)gpus[1]);
+    CHECK(changed > frames / 50 && told > changed / 2 && changed < frames && under > 100 && gpus[0] > 200 && gpus[1] < gpus[0] / 2);
     return fails != 0;
 }
 '''

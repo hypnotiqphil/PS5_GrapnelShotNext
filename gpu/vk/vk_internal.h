@@ -366,13 +366,16 @@ void cpu_words_fast_close();                             // (vk_memory.cpp: RX_V
 // hear of it before this submission's write-back (vk_memory.cpp, "the write-back's diff"). tests/test_wb_diff_cpu_writes.py
 int guest_cpu_write(uint64_t gpu, const void* src, uint64_t n);
 // ---- (ps5, record_ahead.h) the replay's reads, CPU writes and marks of guest memory while its work is held (vk_replay.cpp: replay_mu held) ----
-struct HeldCounts { int64_t reads = 0, reads_apart = 0, reads_left_out = 0, writes = 0, late = 0; };
+struct HeldCounts { int64_t reads = 0, reads_apart = 0, reads_left_out = 0, writes = 0, late = 0, waits = 0, waits_ns = 0, learned = 0; };   // (learned: pages, so far)
 void memory_ahead_want(bool on);   // (the calling thread is the one that records ahead)
+bool memory_ahead_now();           // (whether the calling thread's are the held work's)
 void memory_ahead_begin();         // (from here on they are the held work's)
 /// The held work goes to the GPU after this: its writes made. signalled: before that, its reads of pages the GPU still wrote then (all: every read) looked at
 void memory_ahead_end(bool signalled, bool all);
 void memory_ahead_marks();         // (the marks of what the GPU will write)
 void memory_ahead_look(record_ahead::Reads::Found& f);   // (the reads against the signal's capture, the one last taken)
+/// The pages of what the look found are waited for from now on. false: that does not help with all of it (record_ahead::Learned)
+bool memory_ahead_learn(const record_ahead::Reads::Found& f);
 void memory_ahead_forget(HeldCounts& c);
 void guest_cpu_wrote(uint64_t gpu, uint64_t n);
 void memory_table_begin();                         // (longshot: a recording's page table changes held back for its upload commands)
@@ -483,6 +486,8 @@ bool memory_has_shadow(uint64_t guest, uint64_t n);
 /// there (the game writes several submits ahead of the replay), the rest from guest memory. False when unreadable
 /// kind: what for, record_ahead::Kind (0, Search: a small buffer searched for pointers; 1, Exact)
 bool memory_read_as_submitted(uint64_t gpu, void* dst, uint64_t n, int kind = 0);
+/// memory_read_as_submitted, Exact, for a read the caller lays `over` over next: what guest memory holds there does not matter (record_ahead.h, Cover)
+bool memory_read_under(uint64_t gpu, void* dst, uint64_t n, record_ahead::Cover& over);
 /// host->gpu_read for the replay: guest memory as it is now, with what held work wrote there (record_ahead.h)
 int memory_live_read(uint64_t gpu, void* dst, uint64_t n);
 struct SubmittedRead { uint64_t gpu; void* dst; uint64_t n; };
@@ -598,6 +603,9 @@ int vk_part_or_next_wait(uint64_t part, uint64_t timeout_ns);
 /// rec_map_mu, which nothing that holds it waits on another lock but skip_tail_mu: it may be called with wb_pages_mu held
 uint64_t vk_parts_reached();
 uint64_t vk_part_seq(uint64_t part);
+/// (record_ahead.h) Waits until the GPU is done with every part it was given. What is held is not among them: its parts take their places when they go. false: not
+/// known, or not within timeout_ns
+bool vk_parts_given_wait(uint64_t timeout_ns);
 /// (longshot) HOS_FRAME_SKIP_TAIL=1 on a card with VRAM mirrors: the game's frame limiter waits for the frame before only up to its
 /// gameplay upscale (vk_replay.cpp skip_tail_wait), and a capture's late pages for their writer's part (vk_memory.cpp)
 bool skip_tail_on();

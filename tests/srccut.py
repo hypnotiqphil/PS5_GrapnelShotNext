@@ -227,6 +227,8 @@ namespace record_ahead { enum Kind : unsigned char { Search = 0, Exact = 1 }; }
 struct HeldMark { uint64_t lo, hi, value, part; };
 [[maybe_unused]] inline bool held_now() { return false; }
 [[maybe_unused]] inline void held_mark(const HeldMark&) {}
+[[maybe_unused]] inline void held_first(uint64_t, uint64_t) {}
+[[maybe_unused]] inline bool held_as_it_is(uint64_t) { return false; }
 [[maybe_unused]] inline void held_read(uint64_t, void*, uint64_t, int, bool = false) {}
 [[maybe_unused]] inline bool held_write(uint64_t, const void*, uint64_t) { return false; }
 """

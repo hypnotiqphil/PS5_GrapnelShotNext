@@ -1949,6 +1949,18 @@ void ub_copy_keep(uint64_t addr, uint64_t n, const uint8_t* base, size_t first, 
     c.on = true, c.base = base, c.addr = addr, c.n = n, c.at = at, c.first = first, c.lim = lim;
     c.rec = rec_value_now, c.view = view, c.epoch = epoch;
 }
+/// What the updates [first, lim) are laid over next: guest memory as the submission had it. Recorded ahead of the game's signal, the GPU may still be writing the frame
+/// before's updates there: only what none of these covers is compared at the signal (record_ahead.h, Cover)
+bool ub_base_read(uint64_t addr, void* dst, uint64_t n, size_t first, size_t lim) {
+    if (!memory_ahead_now()) return memory_read_as_submitted(addr, dst, n, record_ahead::Exact);
+    static thread_local record_ahead::Cover over;
+    over.clear();
+    for (size_t i = first; i < lim; i++) {
+        const UbUpdate& u = ub_updates[i];
+        over.add(std::max(addr, u.dst), std::min(addr + n, u.dst + u.bytes.size()));
+    }
+    return memory_read_under(addr, dst, n, over);
+}
 uint64_t ub_overlay(uint64_t addr, uint64_t n, uint8_t* base, uint64_t (*alloc)(uint64_t n, uint64_t align), uint64_t align) {
     // (a background thread: none, not even the list's size)
     const size_t lim = ub_limit ? std::min(ub_limit, ub_updates.size()) : 0;
@@ -1973,7 +1985,7 @@ uint64_t ub_overlay(uint64_t addr, uint64_t n, uint8_t* base, uint64_t (*alloc)(
     const uint64_t at = alloc(n, align);
     if (at == UINT64_MAX) return UINT64_MAX;
     uint8_t* p = base + at;
-    if (!memory_read_as_submitted(addr, p, n, record_ahead::Exact)) std::memset(p, 0, n);
+    if (!ub_base_read(addr, p, n, first, lim)) std::memset(p, 0, n);
     for (size_t i = first; i < lim; i++) {
         const UbUpdate& u = ub_updates[i];
         const uint64_t lo = std::max(addr, u.dst), hi = std::min(addr + n, u.dst + u.bytes.size());
@@ -1997,7 +2009,8 @@ bool ub_read(uint64_t addr, void* dst, uint64_t n) {
         }
     }
     const uint64_t page = n == 4 ? memory_page_stamp(addr) : 0;
-    if (!memory_read_as_submitted(addr, dst, n, record_ahead::Exact)) return false;
+    const bool apart = !memory_ahead_now() || ub_gap_holds(addr, n, 0, lim) || ub_try_gap(0, lim, addr, n);   // (no update over it: no list to walk for ub_base_read)
+    if (!(apart ? memory_read_as_submitted(addr, dst, n, record_ahead::Exact) : ub_base_read(addr, dst, n, 0, lim))) return false;
     // (most words are not inside an inline update: the scan that finds that is kept for the gap, and the next words
     // in the gap do not walk the list. A word kept from that gap is the capture's own bytes)
     if (ub_gap_holds(addr, n, 0, lim) || ub_try_gap(0, lim, addr, n)) {
@@ -9457,20 +9470,31 @@ bool ra_signalled(const Job& j) {
 /// The marks of what the GPU writes for it, given now; and whether the game changed anything the recording had read
 void ra_look() {
     record_ahead::Reads::Found f;
+    bool helps;
     {
         std::lock_guard lk(replay_mu);
         memory_ahead_marks();
         memory_ahead_look(f);
+        helps = memory_ahead_learn(f);
         memory_ahead_forget(ra_mem);
     }
     ra_st.looked += f.compared, ra_st.exact += f.exact, ra_st.pools += f.pools, ra_st.searches += f.searches, ra_st.unsure += f.unsure;
-    if (!(f.exact + f.pools)) return;
+    if (!(f.exact + f.pools)) return ra_trust.fine();
     ra_st.wrong++;
+    const int64_t rest = helps ? 0 : ra_trust.wrong(bh_now());
     static int said = 0;
-    if (said++ < 20)
-        logf("vk: recorded ahead: the game changed %lld of %lld things read before its signal (%lld of them other pools), the first %u bytes at %#llx: a frame with "
-             "the older ones", (long long)(f.exact + f.pools), (long long)f.compared, (long long)f.pools, f.first_n, (unsigned long long)f.first);
-    if (ra_trust.wrong(bh_now())) logf("vk: recorded ahead: %d such frames: not any more in this session, recorded at the signal as before", record_ahead::Trust::kMostWrong);
+    if (said++ < 40) {
+        std::string what;
+        char b[160];
+        for (size_t i = 0; i < f.diffs.size() && i < 4; i++) {
+            const record_ahead::Reads::Diff& d = f.diffs[i];
+            snprintf(b, sizeof b, " %#llx+%u at +%#x: %08x, then %08x%s;", (unsigned long long)d.guest, d.n, d.off, d.was, d.now, d.pending ? " (the GPU was writing there)" : "");
+            what += b;
+        }
+        logf("vk: recorded ahead: the game changed %lld of %lld things read before its signal (%lld of them other pools): a frame with the older ones.%s %s, %.0f s of rest",
+             (long long)(f.exact + f.pools), (long long)f.compared, (long long)f.pools, what.c_str(),
+             helps ? "The GPU is waited for there from now on" : "Not by the GPU, as far as is known", rest / 1e9);
+    }
 }
 void ra_frame() {   // (a present made)
     int64_t d = 0, x;
@@ -9488,10 +9512,11 @@ void ra_log(double frames) {
     logf("vk: recorded ahead of the game's signal (%.0f presents): %lld frames, in each %.2f ms, %.0f draws and %.1f parts before it (%.1f goes, %.1f stops for a job); "
          "let go %.2f ms after the signal (%.2f at most), in %.2f ms; %lld without it, %lld of them for a thread of the game's; reads %.0f a frame, %.0f of them apart, "
          "%.0f compared, %lld with other bytes in the same pools, %lld written again by then; CHANGED %lld and %lld other pools in %lld frames; %lld left out; %.1f writes kept a frame, %.1f late pages "
-         "left to the signal", frames, (long long)n, ra_st.ns.exchange(0) / 1e6 / by, ra_st.draws.exchange(0) / by, ra_st.parts.exchange(0) / by, ra_st.steps.exchange(0) / by,
+         "left to the signal; %lld pages read later since, %.2f waits a frame for it, %.2f ms", frames, (long long)n, ra_st.ns.exchange(0) / 1e6 / by, ra_st.draws.exchange(0) / by, ra_st.parts.exchange(0) / by, ra_st.steps.exchange(0) / by,
          ra_st.pauses.exchange(0) / by, late / 1e6 / by, ra_st.late_max.exchange(0) / 1e6, ra_st.go_ns.exchange(0) / 1e6 / by, (long long)ra_st.unsignalled.exchange(0),
          (long long)ra_st.asked.exchange(0), m.reads / by, m.reads_apart / by, ra_st.looked.exchange(0) / by, (long long)ra_st.searches.exchange(0), (long long)ra_st.unsure.exchange(0),
-         (long long)ra_st.exact.exchange(0), (long long)ra_st.pools.exchange(0), (long long)ra_st.wrong.exchange(0), (long long)m.reads_left_out, m.writes / by, m.late / by);
+         (long long)ra_st.exact.exchange(0), (long long)ra_st.pools.exchange(0), (long long)ra_st.wrong.exchange(0), (long long)m.reads_left_out, m.writes / by, m.late / by,
+         (long long)m.learned, m.waits / by, m.waits_ns / 1e6 / by);
 }
 
 int presents_ahead() {   // (RX_VK_PRESENTS_AHEAD=<n>: how many presents the game may hand over ahead of the replay; 1)
@@ -11250,6 +11275,17 @@ uint64_t vk_part_seq(uint64_t part) {
     std::lock_guard mk(rec_map_mu);
     const auto it = part_rec.find(part);
     return it == part_rec.end() ? 0 : it->second;
+}
+bool vk_parts_given_wait(uint64_t timeout_ns) {
+    if (!rec_timeline || per_queue_fences_off()) return false;
+    uint64_t seq = 0;
+    {
+        std::lock_guard mk(rec_map_mu);
+        if (!part_rec.empty()) seq = part_rec.rbegin()->second;
+    }
+    int ok = 1;
+    if (seq) wait_rec_seq(seq, timeout_ns, &ok);
+    return ok != 0;
 }
 int vk_part_or_next_wait(uint64_t part, uint64_t timeout_ns) {
     int ok = 0;

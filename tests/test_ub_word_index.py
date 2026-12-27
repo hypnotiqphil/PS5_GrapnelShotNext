@@ -52,6 +52,8 @@ bool ub_try_gap(size_t first, size_t lim, uint64_t addr, uint64_t n) {
 }
 uint64_t reads = 0;
 bool fail_read = false;
+bool memory_ahead_now() { return false; }   // (record_ahead.h: nothing is held here)
+bool ub_base_read(uint64_t, void*, uint64_t, size_t, size_t) { return false; }
 namespace record_ahead { enum Kind : unsigned char { Search = 0, Exact = 1 }; }
 bool memory_read_as_submitted(uint64_t addr, void* dst, uint64_t n, int = 0) {
     reads++;

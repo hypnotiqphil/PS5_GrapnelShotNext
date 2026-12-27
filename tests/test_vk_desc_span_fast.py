@@ -728,11 +728,16 @@ static uint64_t memory_capture_view() {
     g_cap_view_reads++;
     return g_cap_view;
 }
-namespace record_ahead { enum Kind : unsigned char { Search = 0, Exact = 1 }; }
+namespace record_ahead {   // (nothing is held here)
+enum Kind : unsigned char { Search = 0, Exact = 1 };
+struct Cover { void clear() {} void add(uint64_t, uint64_t) {} };
+}
+static bool memory_ahead_now() { return false; }
 static bool memory_read_as_submitted(uint64_t, void* dst, uint64_t n, int = 0) {
     std::memset(dst, 0xAA, n);
     return true;
 }
+static bool memory_read_under(uint64_t gpu, void* dst, uint64_t n, record_ahead::Cover&) { return memory_read_as_submitted(gpu, dst, n); }
 static uint64_t memory_page_stamp(uint64_t) { return 1; }
 static bool stream_holds(const uint8_t*, uint64_t, uint64_t) { return true; }
 static uint64_t test_alloc(uint64_t, uint64_t) {
