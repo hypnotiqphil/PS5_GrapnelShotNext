@@ -1138,7 +1138,9 @@ void hos_ps5_exit(int code) {
     hos_ps5_trail("exit: hos_ps5_exit(%d): the title asks the shell to close it", code);
     fprintf(stderr, "ps5: exit %d: the shell closes the title\n", code);
     fflush(NULL);
-    (void)sceSystemServiceLoadExec("exit", NULL);
+    hos_ps5_trail("exit: what was written is out, the shell is asked now");
+    const int r = sceSystemServiceLoadExec("exit", NULL);
+    hos_ps5_trail("exit: the shell answered %#x", (unsigned)r);   /* (its caller may have a last way out: ps5_relaunch.c end_later) */
     for (;;) sceKernelUsleep(100000);
 }
 #endif /* __PROSPERO__ */

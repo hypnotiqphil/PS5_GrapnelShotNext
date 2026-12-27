@@ -19,6 +19,7 @@
 #include <windows.h>   /* (host/posix's: CreateThread, the events) */
 #include <stdint.h>
 #include <stdio.h>
+#include <unistd.h>
 #include "ps5_relaunch.h"
 
 int sceSystemServiceLoadExec(const char *path, const char *const *argv);
@@ -59,9 +60,23 @@ static int load_exec(const char *path) {
 }
 static void sleep_ms(unsigned ms) { sceKernelUsleep(ms * 1000u); }
 static void exit_title(void) { hos_ps5_exit(0); }
+/* (the last way out: whatever keeps the usual one up, a stream's lock at its flush, the call or the shell. What there was to keep is kept by then: the close work
+   and the options came first) */
+void hos_ps5_trail(const char *fmt, ...);
+static DWORD WINAPI end_main(LPVOID ms) {
+    sceKernelUsleep((uint32_t)(uintptr_t)ms * 1000u);
+    hos_ps5_trail("quit: the title is still there %u s after the shell was asked to close it: it ends by itself", (unsigned)(uintptr_t)ms / 1000);
+    sceKernelUsleep(300000);   /* (the line is written by a thread of its own) */
+    _exit(0);
+}
+static void end_later(unsigned ms) {
+    const HANDLE t = CreateThread(NULL, 64u << 10, end_main, (LPVOID)(uintptr_t)ms, 0, NULL);
+    if (t) CloseHandle(t);
+    else hos_log("quit: no thread for the last way out");
+}
 static DWORD WINAPI relaunch_main(LPVOID unused) {
     (void)unused;
-    static const HosPs5Relaunch ops = {say, close_work, load_exec, sleep_ms, exit_title};
+    static const HosPs5Relaunch ops = {say, close_work, load_exec, sleep_ms, exit_title, end_later};
     hos_ps5_relaunch_run(&ops);
     return 0;
 }
@@ -85,7 +100,7 @@ int hos_ps5_back_to_launcher(void) {
    Quit did nothing but save. On a thread of its own, as above. 1: on its way; 0: no thread for it, nothing done */
 static DWORD WINAPI quit_main(LPVOID unused) {
     (void)unused;
-    static const HosPs5Relaunch ops = {say, close_work, load_exec, sleep_ms, exit_title};
+    static const HosPs5Relaunch ops = {say, close_work, load_exec, sleep_ms, exit_title, end_later};
     hos_ps5_quit_run(&ops);
     return 0;
 }

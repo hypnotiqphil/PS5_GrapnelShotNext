@@ -20,7 +20,7 @@
 
 #define HOS_PS5_RELAUNCH_PATH "/app0/eboot.bin"   /* (the title's own executable: its folder is /app0, ShadowMount's) */
 
-enum { kHosPs5CloseWaitMs = 15000, kHosPs5AcceptWaitMs = 5000 };
+enum { kHosPs5CloseWaitMs = 15000, kHosPs5AcceptWaitMs = 5000, kHosPs5EndWaitMs = 8000 };
 
 typedef struct HosPs5Relaunch {
     void (*say)(const char *line);       /* a line of the log, flushed */
@@ -28,6 +28,9 @@ typedef struct HosPs5Relaunch {
     int (*load_exec)(const char *path);  /* sceSystemServiceLoadExec(path, NULL): returns only when it did not end this process */
     void (*sleep_ms)(unsigned ms);
     void (*exit_title)(void);            /* hos_ps5_exit(0): on the console it does not return */
+    void (*end_later)(unsigned ms);      /* (27/12/2026) started just before it: the process ends by itself if it is still there after ms. The first Quit seen on
+                                            a console: the shell was asked at 49.0 s, the picture stood from 55 s on, and the title was still there at 90 s, when
+                                            it was ended from outside */
 } HosPs5Relaunch;
 
 /* The steps above; returns only where exit_title returns (a test) */
@@ -51,6 +54,7 @@ static inline void hos_ps5_relaunch_run(const HosPs5Relaunch *o) {
         snprintf(line, sizeof line, "relaunch: FALLBACK: refused (%#x): the title closes; start it again from the home screen: its launch "
                  "screen shows", (unsigned)r);
     o->say(line);
+    if (o->end_later) o->end_later(kHosPs5EndWaitMs);
     o->exit_title();
 }
 
@@ -65,5 +69,6 @@ static inline void hos_ps5_quit_run(const HosPs5Relaunch *o) {
         o->say(line);
     }
     o->say("quit: hos_ps5_exit: the system closes the title");
+    if (o->end_later) o->end_later(kHosPs5EndWaitMs);
     o->exit_title();
 }
