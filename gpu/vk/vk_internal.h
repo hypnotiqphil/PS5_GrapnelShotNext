@@ -514,8 +514,29 @@ void memory_stamp_gpu(uint64_t guest, uint64_t size);   // (a GPU write: memory_
 void memory_protect_gpu(uint64_t guest, uint64_t size);  // (RX_VK_PROTECT_BARE=1: pages a shader writes through a table pointer)
 /// (vk_replay.cpp) guest memory as the stream's place sees it: as submitted, the stream's uniform updates before it over it
 bool ub_read(uint64_t addr, void* dst, uint64_t n);
+/// (hookshot, ps5, 2026-11-15) The bytes an upload reads a texture's storage into (vk_texture.cpp's scratch: a whole 16 MB
+/// level where the texture shadow has a page of it). On the console a buffer of 1 MB or more is a block of direct memory of its
+/// own (hos_ps5_block), given back when the vector lets it go: from the host heap, each was a 32 MB block mapped for one
+/// upload, and the small allocations that landed in its other half kept it. Smaller ones, a block refused and every other
+/// platform: the heap, as std::allocator. RX_VK_SCRATCH_BLOCKS=0: the heap always (vk_memory.cpp)
+void* scratch_take(size_t bytes);
+void scratch_give(void* p, size_t bytes);
+template <class T>
+struct ScratchAlloc {
+    using value_type = T;
+    ScratchAlloc() = default;
+    template <class U>
+    ScratchAlloc(const ScratchAlloc<U>&) {}
+    T* allocate(size_t n) { return static_cast<T*>(scratch_take(n * sizeof(T))); }
+    void deallocate(T* p, size_t n) { scratch_give(p, n * sizeof(T)); }
+    template <class U>
+    bool operator==(const ScratchAlloc<U>&) const { return true; }
+    template <class U>
+    bool operator!=(const ScratchAlloc<U>&) const { return false; }
+};
+using ScratchBytes = std::vector<uint8_t, ScratchAlloc<uint8_t>>;
 /// [guest, guest + n) as of the submit being replayed: live itself, or scratch holding it with the kept pages over it
-const uint8_t* memory_as_submitted(uint64_t guest, const uint8_t* live, uint64_t n, std::vector<uint8_t>& scratch);
+const uint8_t* memory_as_submitted(uint64_t guest, const uint8_t* live, uint64_t n, ScratchBytes& scratch);
 void memory_drop_shadow(uint64_t guest, uint64_t size);   // (a write the capture did not take: the copies go)
 /// (EvilBoyce) the newest submission value whose write-back reaches into [guest, guest + size) (0: none ever); *ever set
 /// when any write-back ever did

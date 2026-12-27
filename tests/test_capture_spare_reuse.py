@@ -8,7 +8,7 @@ import tempfile
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
-from srccut import block
+from srccut import block, CAPTURE_ROOM
 from area_settings import SETTINGS_CXX
 
 
@@ -50,6 +50,7 @@ static bool cap_arena_on() { return false; }   // (RX_VK_CAP_ARENA_MB=0: tests/t
 static void cap_arena_start() {}
 static bool cap_arena_buffer(uint64_t, unsigned, VkBuffer&, VmaAllocation&, void**) { return false; }
 static void cap_note_arena(bool) {}
+@ROOM@
 static bool create_buffer_cached(uint64_t, unsigned, VkBuffer& b, VmaAllocation& a, void** m, bool) {
     ++driver_allocations;
     if (refuse) return false;
@@ -154,6 +155,7 @@ static void cap_note_let_go(uint64_t) {}
 static bool cap_arena_on() { return false; }
 static bool cap_arena_owns(VmaAllocation) { return false; }
 static void cap_note_arena(bool) {}
+@ROOM@
 static void memory_capture_arena_pressure() {}
 static void* GetCurrentThread() { return nullptr; }
 static void SetThreadDescription(void*, const wchar_t*) {}
@@ -199,7 +201,7 @@ int main() {
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder)
         for program in (harness, worker):
-            (path / "test.cpp").write_text(SETTINGS_CXX + program)
+            (path / "test.cpp").write_text((SETTINGS_CXX + program).replace("@ROOM@", CAPTURE_ROOM))
             exe = path / "test.exe"
             subprocess.run([args.cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-pthread",
                             str(path / "test.cpp"), "-o", str(exe)], check=True)

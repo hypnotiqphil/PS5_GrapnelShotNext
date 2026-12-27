@@ -22,7 +22,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-__all__ = ["block", "between", "find", "CutError", "PACKED_SPIRV", "STAGE_MODULES"]
+__all__ = ["block", "between", "find", "CutError", "PACKED_SPIRV", "STAGE_MODULES", "CAPTURE_ROOM"]
 
 # vk_shader.h's Stage holds its SPIR-V packed on the console, and vk_progcache.cpp gives a stage read from the cache its module
 # through stage_module and lets it go through stage_module_drop (the lazy shader modules: tests/test_lazy_modules.py has those). For
@@ -231,4 +231,14 @@ struct HeldMark { uint64_t lo, hi, value, part; };
 [[maybe_unused]] inline bool held_as_it_is(uint64_t) { return false; }
 [[maybe_unused]] inline void held_read(uint64_t, void*, uint64_t, int, bool = false) {}
 [[maybe_unused]] inline bool held_write(uint64_t, const void*, uint64_t) { return false; }
+"""
+
+# cap_buf_size and cap_buf_get ask the console's rule for its one memory first (gpu/vk/cap_room.h, tests/test_cap_room.py). For the checks
+# that cut them: the free memory not known, as everywhere else, so that nothing is asked of it
+CAPTURE_ROOM = f"""
+#include "{(Path(__file__).resolve().parents[1] / 'gpu/vk/cap_room.h').as_posix()}"
+namespace cap_room = mkwvk::cap_room;
+[[maybe_unused]] static int64_t direct_free() {{ return -1; }}
+[[maybe_unused]] static uint64_t cap_line() {{ return 0; }}
+[[maybe_unused]] static void cap_note_no_room(uint64_t) {{}}
 """

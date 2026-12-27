@@ -200,7 +200,21 @@ int32_t hos_heap_pieces_release(int64_t start, size_t length);
 struct hos_heap_pieces_stats {
     uint64_t blocks, bytes, pieces;
     uint64_t made, given_back, refused, full, map_failed, bad, pieces_made, smallest_kib;
+    uint64_t driver_blocks, driver_bytes, driver_made, ask_refused;
 };
+/* (2026-12-26) What the calling thread asks the Vulkan driver for between these two (the renderer's allocator, gpu/vk/vk_vma.cpp) can be
+   done without: an allocation of direct memory that would leave less than the title's floor and HOS_ASK_OVER_MB is refused then, where it
+   ended the title. pieces: and one the kernel has no piece for is made of several. The slot, for the end (-1: none left, the ask is as any
+   other); the end says what happened, the bits below. The state of the calling thread's own ask (-1: it has none) and the refusal itself
+   are for the wrap of sceKernelAllocateDirectMemory */
+#define HOS_ASK_PIECES 1
+#define HOS_ASK_REFUSED 2
+#define HOS_ASK_MADE 4
+#define HOS_ASK_OVER_MB 32
+int hos_ps5_ask(int pieces);
+int hos_ps5_ask_end(int slot);
+int hos_ps5_ask_state(void);
+int hos_ps5_ask_refused(uint64_t want_mb, uint64_t free_mb, uint64_t floor_mb);
 void hos_heap_pieces_stats(struct hos_heap_pieces_stats *s);
 void hos_heap_arena_note(void *mspace);
 unsigned hos_heap_trim(void);

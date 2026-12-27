@@ -26,7 +26,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
-from srccut import block, between  # noqa: E402
+from srccut import block, between, CAPTURE_ROOM  # noqa: E402
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 
@@ -118,6 +118,7 @@ static void destroy_buffer(VkBuffer, VmaAllocation a) {
     ++destroyed;
 }
 static void cap_note_arena(bool made) { (made ? arena_made : arena_back)++; }
+@ROOM@
 static unsigned give_backs;
 static uint64_t given_back;
 static uint64_t cap_arena_give_back() {
@@ -261,7 +262,7 @@ def main():
         "uint64_t cap_buf_size(", "bool cap_spare_place(", "void cap_buf_free(", "bool cap_buf_get("))
     with tempfile.TemporaryDirectory() as tmp:
         t = Path(tmp)
-        (t / "ready.cpp").write_text(PREFIX + body + MAIN, encoding="utf-8")
+        (t / "ready.cpp").write_text((PREFIX + body + MAIN).replace("@ROOM@", CAPTURE_ROOM), encoding="utf-8")
         exe = t / "ready"
         subprocess.run([args.cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-pthread", "-I" + str(ROOT),
                         "-I" + str(ROOT / "tests"), str(t / "ready.cpp"), "-o", str(exe)],

@@ -29,6 +29,14 @@
      the heap then releases the block, which gives every piece back.
    No heap call here (the callers hold the heap's arena lock and its segment lock): tables in .bss, a spin lock.
 
+   (2026-12-26, Grapnel Shot Next) And the Vulkan driver's, when the renderer's allocator says so (hos_ps5_ask, hos_ps5_ask_end round its
+   vkAllocateMemory: gpu/vk/vk_vma.cpp allocate_by_room). The driver wants 2 MiB and more in one piece, or in parts of 2 MiB at places of
+   2 MiB. In the house of skulltulas at Kakariko (run of 27b4aad7, 2256.8 s) 291 MiB were free in 771 pieces, the largest of 2 MiB: a
+   render target of 9 MB could not be made, and the scene stood still for 2.6 s. The GPU, like the CPU, reaches memory through its
+   addresses, and the guest window it reads all the time is units of 64 KiB side by side: so an allocation the driver was refused, its
+   own second way too, is asked for once more, and made of pieces of 64 KiB and more here. Not at an address the driver leaves open
+   (it tries that when its own region has no room): refused then, as before. A part of such a block may be mapped (a sparse bind).
+
    Also here: the heap's arenas (ps5_platform.c's wrap of create_mspace notes them) and hos_heap_trim, dlmalloc's own trim of
    each (mspace_trim: the free top of an arena's last segment and its other segments that are all free go back), which the
    memory watch calls every HOOKSHOT_PS5_HEAP_TRIM_S seconds (host/hos_thread.c; 0 or unset: never). */
@@ -50,7 +58,9 @@ int mspace_trim(void *msp, size_t pad) __attribute__((weak));
 #define HP_UNIT ((size_t)1 << 16)
 #define HP_FIXED 0x10   /* (PS5_KERNEL_MAP_FIXED) */
 #define HP_BLOCKS 256
-#define HP_PIECES 64
+#define HP_PIECES 128
+#define HP_DRIVER 192   /* (the slots the driver's blocks may take: the heap's come first) */
+#define HP_ASKS 32
 #define HP_MAPPERS 32
 #define HP_ARENAS 16
 /* a block's start as the heap keeps it: 0x7a << 40 plus its slot << 32 (the direct memory's offsets end at 16 GiB) */
@@ -61,6 +71,7 @@ struct hp_block {
     int state;   /* 0 free, 1 being made, 2 made (the heap holds its start) */
     unsigned n;
     size_t length;
+    int driver;   /* (the driver's: mapped where it says, its parts too) */
     int64_t start[HP_PIECES];
     uint32_t units[HP_PIECES];
 };
@@ -69,6 +80,11 @@ static int hp_lock;
 static volatile int hp_mappers[HP_MAPPERS];   /* the threads inside the heap's map call (tid; 0: a free slot) */
 static uint64_t hp_made, hp_given, hp_refused, hp_full, hp_map_failed, hp_bad, hp_pieces_made, hp_smallest;
 static uint64_t hp_now, hp_bytes_now, hp_pieces_now;
+static uint64_t hp_driver_now, hp_driver_bytes, hp_driver_made, hp_ask_refused;
+/* the threads between hos_ps5_ask and its end (a table by thread, no thread_local: the wrap that asks runs inside the heap's own
+   map call and in the window's fault handler, where a thread's first look at a variable of its own would ask the heap for it) */
+static struct { volatile int tid, state; } hp_asks[HP_ASKS];
+static volatile int hp_asks_n;
 
 static void hp_take_lock(void) { while (__atomic_exchange_n(&hp_lock, 1, __ATOMIC_ACQUIRE)) __builtin_ia32_pause(); }
 static void hp_give_lock(void) { __atomic_store_n(&hp_lock, 0, __ATOMIC_RELEASE); }
@@ -101,6 +117,53 @@ static int hp_is_mapper(int tid) {
     return 0;
 }
 
+/* (ps5.h) what the calling thread asks for from here to the end may be refused; pieces: and be made of pieces */
+int hos_ps5_ask(int pieces) {
+    const int tid = hos_ps5_tid();
+    for (int i = 0; i < HP_ASKS; i++) {
+        int none = 0;
+        if (hp_asks[i].tid || !__atomic_compare_exchange_n(&hp_asks[i].tid, &none, -1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
+        hp_asks[i].state = pieces ? HOS_ASK_PIECES : 0;
+        __atomic_store_n(&hp_asks[i].tid, tid, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&hp_asks_n, 1, __ATOMIC_RELEASE);
+        return i;
+    }
+    return -1;   /* (more at once than slots: this one as before) */
+}
+int hos_ps5_ask_end(int slot) {
+    if (slot < 0 || slot >= HP_ASKS) return 0;
+    const int state = hp_asks[slot].state;
+    __atomic_fetch_sub(&hp_asks_n, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&hp_asks[slot].tid, 0, __ATOMIC_RELEASE);
+    return state;
+}
+/* the calling thread's ask, or NULL (a thread inside the heap's map call has none: the driver's own heap calls are the heap's) */
+static volatile int *hp_ask(void) {
+    if (!__atomic_load_n(&hp_asks_n, __ATOMIC_ACQUIRE)) return NULL;
+    const int tid = hos_ps5_tid();
+    if (hp_is_mapper(tid)) return NULL;
+    for (int i = 0; i < HP_ASKS; i++)
+        if (__atomic_load_n(&hp_asks[i].tid, __ATOMIC_ACQUIRE) == tid) return &hp_asks[i].state;
+    return NULL;
+}
+/* (ps5.h) an allocation of `want_mb` with `free_mb` free, `floor_mb` to stay: 1 when it is an ask that is refused */
+int hos_ps5_ask_refused(uint64_t want_mb, uint64_t free_mb, uint64_t floor_mb) {
+    volatile int *const state = hp_ask();
+    if (!state) return 0;
+    if (free_mb >= floor_mb + HOS_ASK_OVER_MB + want_mb) return 0;
+    *state |= HOS_ASK_REFUSED;   /* (and the driver's second way, part by part, with it: the wrap) */
+    const uint64_t n = __atomic_add_fetch(&hp_ask_refused, 1, __ATOMIC_RELAXED);
+    if (n <= 20 || n % 100 == 0)
+        hos_ps5_trail("memory: the driver's allocation of %llu MiB refused, %llu MiB free and %llu to stay: what was to be made with it is "
+                      "left out (%llu so far)", (unsigned long long)want_mb, (unsigned long long)free_mb,
+                      (unsigned long long)(floor_mb + HOS_ASK_OVER_MB), (unsigned long long)n);
+    return 1;
+}
+int hos_ps5_ask_state(void) {
+    volatile int *const state = hp_ask();
+    return state ? *state : -1;
+}
+
 /* HOOKSHOT_PS5_HEAP_PIECES_KB in bytes, rounded up to 64 KiB; 0: off */
 size_t hos_heap_pieces_min(void) {
     const char *e = getenv("HOOKSHOT_PS5_HEAP_PIECES_KB");
@@ -113,16 +176,18 @@ size_t hos_heap_pieces_min(void) {
    heap's map call asked and the setting allows it: 0 and *start_out set; else `refused` as it was */
 int32_t hos_heap_pieces_after_refusal(int32_t refused, int64_t search_start, int64_t search_end, size_t length, size_t alignment,
                                       int32_t type, int64_t *start_out) {
-    if (!refused || !start_out || search_start != 0 || search_end <= 0 || alignment > HP_UNIT || length < 2 * HP_UNIT ||
-        (length & (HP_UNIT - 1)))
+    if (!refused || !start_out || search_start != 0 || search_end <= 0 || length < 2 * HP_UNIT || (length & (HP_UNIT - 1)))
         return refused;
-    if (!hp_is_mapper(hos_ps5_tid())) return refused;
-    const size_t least = hos_heap_pieces_min();
+    volatile int *const ask = hp_ask();
+    const int driver = ask && (*ask & (HOS_ASK_PIECES | HOS_ASK_REFUSED)) == HOS_ASK_PIECES;
+    if (!driver && (alignment > HP_UNIT || !hp_is_mapper(hos_ps5_tid()))) return refused;
+    if (driver) alignment = HP_UNIT;   /* (of the pieces: the place they are mapped at has the driver's) */
+    const size_t least = driver ? HP_UNIT : hos_heap_pieces_min();
     if (!least) return refused;
     struct hp_block *b = NULL;
     unsigned slot = 0;
     hp_take_lock();
-    for (; slot < HP_BLOCKS; slot++)
+    for (; slot < (driver ? HP_DRIVER : HP_BLOCKS); slot++)
         if (!hp_blocks[slot].state) {
             b = &hp_blocks[slot];
             b->state = 1;
@@ -165,13 +230,25 @@ int32_t hos_heap_pieces_after_refusal(int32_t refused, int64_t search_start, int
                           (unsigned long long)((length - left) >> 10), n, (unsigned long long)(largest_then >> 10));
         return refused;
     }
-    b->n = n, b->length = length;
+    b->n = n, b->length = length, b->driver = driver;
+    if (driver) *ask |= HOS_ASK_MADE;
     uint32_t big = 0, small = ~0u;
     for (unsigned i = 0; i < n; i++) {
         if (b->units[i] > big) big = b->units[i];
         if (b->units[i] < small) small = b->units[i];
     }
     __atomic_store_n(&b->state, 2, __ATOMIC_RELEASE);
+    if (driver) {
+        __atomic_add_fetch(&hp_driver_now, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&hp_driver_bytes, length, __ATOMIC_RELAXED);
+        const uint64_t k = __atomic_add_fetch(&hp_driver_made, 1, __ATOMIC_RELAXED);
+        if (k <= 20 || k % 100 == 0)
+            hos_ps5_trail("memory: an allocation of the driver's of %llu KiB made of %u pieces (the largest %llu KiB, the smallest %llu KiB): no "
+                          "free piece of that size (%llu so far)", (unsigned long long)(length >> 10), n, (unsigned long long)big << 6,
+                          (unsigned long long)small << 6, (unsigned long long)k);
+        *start_out = (int64_t)(HP_TAG + ((uint64_t)slot << 32));
+        return 0;
+    }
     __atomic_add_fetch(&hp_now, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&hp_bytes_now, length, __ATOMIC_RELAXED);
     __atomic_add_fetch(&hp_pieces_now, n, __ATOMIC_RELAXED);
@@ -191,8 +268,41 @@ int32_t hos_heap_pieces_after_refusal(int32_t refused, int64_t search_start, int
     return 0;
 }
 
+/* a driver's block, or a part of it from its byte `from` on, at *address: where the driver says, piece by piece, each looked at (the
+   driver does so with its own parts); any other place is no answer, and it asks again or gives the block back */
+static int32_t hp_driver_map(struct hp_block *b, uint64_t from, void **address, size_t length, int protection, int flags) {
+    if (!address || !*address || ((uintptr_t)*address & (HP_UNIT - 1)) || ((from | length) & (HP_UNIT - 1)) || !length ||
+        from + length > b->length)
+        return HP_ERROR;
+    char *const at = (char *)*address;
+    uint64_t begin = 0;
+    size_t off = 0;
+    for (unsigned i = 0; i < b->n && off < length; i++) {
+        const uint64_t size = (uint64_t)b->units[i] << 16, end = begin + size;
+        if (end > from + off) {
+            const uint64_t skip = from + off - begin;
+            const size_t part = size - skip < length - off ? (size_t)(size - skip) : length - off;
+            void *p = at + off;
+            const int32_t r = hos_ps5_piece_map(&p, part, protection, flags, b->start[i] + (int64_t)skip, HP_UNIT);
+            if (r != 0 || p != at + off) {
+                if (r == 0) hos_ps5_piece_unmap(p, part, 0);
+                if (off) hos_ps5_piece_unmap(at, off, 0);
+                if (__atomic_fetch_add(&hp_map_failed, 1, __ATOMIC_RELAXED) < 8)
+                    hos_ps5_trail("memory: the driver's block of pieces at %p (%llu KiB): its piece %u of %u not mapped (%#x, at %p)", (void *)at,
+                                  (unsigned long long)(length >> 10), i + 1, b->n, (unsigned)r, p);
+                return r ? r : HP_ERROR;
+            }
+            off += part;
+        }
+        begin = end;
+    }
+    return off == length ? 0 : HP_ERROR;
+}
+
 /* (the wrap of sceKernelMapDirectMemory, for a start of this file's) each piece at its place, side by side from *address */
 int32_t hos_heap_pieces_map(void **address, size_t length, int protection, int flags, int64_t start, size_t alignment) {
+    struct hp_block *const whole = hp_block_of((int64_t)((uint64_t)start & ~(uint64_t)0xffffffffu));
+    if (whole && whole->driver) return hp_driver_map(whole, (uint64_t)start & 0xffffffffu, address, length, protection, flags);
     struct hp_block *b = hp_block_of(start);
     if (!b || b->length != length || !address || !*address || !(flags & HP_FIXED) || ((uintptr_t)*address & (HP_UNIT - 1))) {
         if (__atomic_fetch_add(&hp_bad, 1, __ATOMIC_RELAXED) < 8)
@@ -229,10 +339,16 @@ int32_t hos_heap_pieces_release(int64_t start, size_t length) {
         return HP_ERROR;
     }
     for (unsigned i = 0; i < b->n; i++) hos_ps5_piece_give(b->start[i], (size_t)b->units[i] << 16);
-    __atomic_sub_fetch(&hp_now, 1, __ATOMIC_RELAXED);
-    __atomic_sub_fetch(&hp_bytes_now, b->length, __ATOMIC_RELAXED);
-    __atomic_sub_fetch(&hp_pieces_now, b->n, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&hp_given, 1, __ATOMIC_RELAXED);
+    if (b->driver) {
+        __atomic_sub_fetch(&hp_driver_now, 1, __ATOMIC_RELAXED);
+        __atomic_sub_fetch(&hp_driver_bytes, b->length, __ATOMIC_RELAXED);
+    } else {
+        __atomic_sub_fetch(&hp_now, 1, __ATOMIC_RELAXED);
+        __atomic_sub_fetch(&hp_bytes_now, b->length, __ATOMIC_RELAXED);
+        __atomic_sub_fetch(&hp_pieces_now, b->n, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&hp_given, 1, __ATOMIC_RELAXED);
+    }
+    b->driver = 0;
     b->n = 0, b->length = 0;
     __atomic_store_n(&b->state, 0, __ATOMIC_RELEASE);
     return 0;
@@ -246,6 +362,8 @@ void hos_heap_pieces_stats(struct hos_heap_pieces_stats *s) {
     s->full = __atomic_load_n(&hp_full, __ATOMIC_RELAXED), s->map_failed = __atomic_load_n(&hp_map_failed, __ATOMIC_RELAXED);
     s->bad = __atomic_load_n(&hp_bad, __ATOMIC_RELAXED), s->pieces_made = __atomic_load_n(&hp_pieces_made, __ATOMIC_RELAXED);
     s->smallest_kib = __atomic_load_n(&hp_smallest, __ATOMIC_RELAXED) << 6;
+    s->driver_blocks = __atomic_load_n(&hp_driver_now, __ATOMIC_RELAXED), s->driver_bytes = __atomic_load_n(&hp_driver_bytes, __ATOMIC_RELAXED);
+    s->driver_made = __atomic_load_n(&hp_driver_made, __ATOMIC_RELAXED), s->ask_refused = __atomic_load_n(&hp_ask_refused, __ATOMIC_RELAXED);
 }
 
 /* ---- the heap's arenas, and dlmalloc's trim of them ---- */

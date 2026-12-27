@@ -13,7 +13,7 @@ import tempfile
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
-from srccut import block
+from srccut import block, CAPTURE_ROOM
 
 
 def main():
@@ -82,6 +82,7 @@ static void cap_arena_start() {}
 static bool cap_arena_buffer(uint64_t, unsigned, VkBuffer&, VmaAllocation&, void**) { return false; }
 static bool cap_arena_owns(VmaAllocation) { return false; }
 static void cap_note_arena(bool) {}
+@ROOM@
 static void memory_capture_arena_pressure() {}
 static bool env_on(const char*) { return false; }
 struct StartSettings { int capture_min_mb = 0; };   // (the game's settings as the run started: Auto)
@@ -276,7 +277,7 @@ int main() {
 """
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder)
-        (path / "test.cpp").write_text(fixture)
+        (path / "test.cpp").write_text(fixture.replace("@ROOM@", CAPTURE_ROOM))
         exe = path / "test.exe"
         subprocess.run([args.cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-pthread",
                         str(path / "test.cpp"), "-o", str(exe)], check=True)

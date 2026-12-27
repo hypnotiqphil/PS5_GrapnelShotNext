@@ -1557,7 +1557,7 @@ LevelGeo level_geo(const Texture& tex, uint32_t level) {   // (level: the image'
 }
 
 /// The guest bytes [gpu, gpu + n) in host memory: in place when contiguous, else copied into scratch
-const uint8_t* guest_bytes(uint64_t gpu, uint64_t n, std::vector<uint8_t>& scratch) {
+const uint8_t* guest_bytes(uint64_t gpu, uint64_t n, ScratchBytes& scratch) {
     uint64_t avail = 0;
     const uint8_t* p = host->gpu_ptr(gpu, &avail);
     // (below 1 TB the GPU address is the guest's: the storage as it was at the submit being replayed, where the game has
@@ -2105,7 +2105,7 @@ bool upload_astc_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {
         astc_fail = "no staging memory for its ASTC blocks";
         return false;
     }
-    std::vector<uint8_t> scratch;
+    ScratchBytes scratch;
     const int64_t stage_t0 = step_now();
     for (size_t k = 0; k < layers.size(); k++) {
         const uint64_t at = (uint64_t)layers[k] * layer_size + tail0;
@@ -3277,7 +3277,7 @@ bool pack_attach(Texture& tex, const texture_pack::Wanted& w) {
 /// The two stages of texture_pack::lookup over a texture's storage now (known: an ASTC first upload's blocks_hash, else 0)
 const texture_pack::Wanted* pack_lookup(const Texture& tex, uint64_t total, uint64_t known) {
     const auto t0 = std::chrono::steady_clock::now();
-    static thread_local std::vector<uint8_t> scratch;
+    static thread_local ScratchBytes scratch;
     auto read = [&](uint64_t off, uint8_t* out) {
         const uint8_t* p = guest_bytes(tex.gpu + off, 64, scratch);
         if (p) std::memcpy(out, p, 64);
@@ -3372,7 +3372,7 @@ void pack_log_hash(const Texture& tex, uint64_t total) {
     if (!total || logged.fetch_add(1, std::memory_order_relaxed) >= 50000) return;
     FILE* out = tex_hash_file();
     if (!out) return;
-    static thread_local std::vector<uint8_t> scratch;
+    static thread_local ScratchBytes scratch;
     auto read = [&](uint64_t off, uint8_t* out) {
         const uint8_t* p = guest_bytes(tex.gpu + off, 64, scratch);
         if (p) std::memcpy(out, p, 64);
@@ -3647,7 +3647,7 @@ uint64_t blocks_hash_memoized(const Texture& tex, uint64_t total) {   // (the st
             return v;
         }
     }
-    static thread_local std::vector<uint8_t> scratch;
+    static thread_local ScratchBytes scratch;
     astc_reuse::Hasher h;
     for (uint64_t at = 0; at < total; at += 64ull << 20) {
         const uint64_t n = std::min<uint64_t>(64ull << 20, total - at);
@@ -3717,7 +3717,7 @@ uint64_t storage_hash(uint64_t gpu, uint64_t n) {
     uint64_t avail = 0;
     const uint8_t* p = guest && !memory_has_shadow(gpu, n) ? host->gpu_ptr(gpu, &avail) : nullptr;
     if (avail < n) p = nullptr;
-    static thread_local std::vector<uint8_t> scratch;
+    static thread_local ScratchBytes scratch;
     astc_reuse::Hasher h;
     for (uint64_t at = 0; at < n; at += 64ull << 20) {
         const uint64_t k = std::min<uint64_t>(64ull << 20, n - at);
@@ -3757,7 +3757,7 @@ uint32_t range_kinds(uint64_t gpu, uint64_t at, uint64_t n, uint32_t bw, uint32_
         if (nthreads > 1) ::mkwvk::cxx_escape::fork_join("texture kinds check", nthreads, part, helper_thread_start);
         else part(0);
     } else {
-        static thread_local std::vector<uint8_t> scratch;
+        static thread_local ScratchBytes scratch;
         bool mine = false;
         for (uint64_t c = 0; c < n && kinds.load(); c += 16ull << 20) {
             const uint64_t k = std::min<uint64_t>(16ull << 20, n - c);
@@ -4212,7 +4212,7 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
         static const bool dz_on = [] { const char* e = getenv("RX_VK_DEPTH_ZERO"); return !(e && env_value_off(e)); }();
         static std::atomic<int64_t> dz_n{0}, dz_bytes{0}, dz_not{0};
         if (dz_on && !large_zero_checked && !dirty && (tex.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && tex.image && !tex.sparse && tex.type != VK_IMAGE_TYPE_3D) {
-            static thread_local std::vector<uint8_t> zs;
+            static thread_local ScratchBytes zs;
             bool zero = true;
             for (uint64_t at = 0; at < total && zero; at += 16ull << 20) {
                 const uint64_t n = std::min<uint64_t>(16ull << 20, total - at);
@@ -4247,7 +4247,8 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
     const uint32_t copy_layers = tex.type == VK_IMAGE_TYPE_3D ? 1 : tex.layers;
     const VkImageAspectFlags aspect = tex.aspect;
     std::vector<VkBufferImageCopy> copies;
-    std::vector<uint8_t> scratch, lin;
+    ScratchBytes scratch;   // (vk_internal.h: on the console, 1 MB and more out of the host heap)
+    std::vector<uint8_t> lin;
     VkBuffer buffer = VK_NULL_HANDLE;
     UploadLayoutGuard up_guard;
     uint64_t astc_bad_blocks = 0;   // (illegal ASTC blocks decoded here, over every level and layer)
@@ -6316,7 +6317,7 @@ Texture* texture_touch(Texture* tex, bool for_sampling) {
                 uint64_t part = 0, nz = 0, readable = 0;
                 for (const auto& r : dirty) part += r.second - r.first;
                 if (partial) {   // (what the CPU wrote: how much of it is not zero, and in which levels)
-                    std::vector<uint8_t> b;
+                    ScratchBytes b;   // (12-16 MB for a big texture the CPU rewrote: out of the console's heap too)
                     char lv[96] = "";
                     int lvn = 0;
                     for (const auto& r : dirty) {

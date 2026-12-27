@@ -261,7 +261,8 @@ static Staging staging(uint64_t n, uint64_t) {
     if (staging_bytes.size() < n) staging_bytes.resize((size_t)n);
     return {&staging_buf_obj, 0, staging_bytes.data(), &staging_alloc_obj};
 }
-static const uint8_t* guest_bytes(uint64_t, uint64_t n, std::vector<uint8_t>& scratch) {
+using ScratchBytes = std::vector<uint8_t>;   // (vk_internal.h: big ones out of the host heap on the console)
+static const uint8_t* guest_bytes(uint64_t, uint64_t n, ScratchBytes& scratch) {
     scratch.assign((size_t)n, 0x5Au);
     return scratch.data();
 }

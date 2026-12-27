@@ -338,12 +338,20 @@ int32_t __wrap_sceKernelAllocateDirectMemory(int64_t search_start, int64_t searc
        free memory as last measured, less what was allocated since, comes within 64 MiB of that: an image has a memory object
        of its own now (RX_VK_IMAGE_DEDICATED_KB), most of them under 16 MiB, where the 16 MiB blocks were each measured */
     if (length >= ((size_t)1 << 20)) {
+        const int ask = hos_ps5_ask_state();   /* (2026-12-26: the renderer's allocator, which can take a refusal: ps5_heap_pieces.c) */
+        if (ask >= 0 && (ask & HOS_ASK_REFUSED)) return (int32_t)0x8002000c;   /* (the kernel's own answer when none is free) */
         const char *e = getenv("HOOKSHOT_PS5_MEMORY_FLOOR_MB");
         const uint64_t floor_mb = e ? strtoull(e, NULL, 0) : 768, want_mb = (length + (1u << 20) - 1) >> 20;
         uint64_t direct = 0, flexible = 0, largest = 0;
         const int64_t est = __atomic_load_n(&hos_ps5_free_estimate, __ATOMIC_RELAXED);
+        /* (an ask by the estimate first, which every allocation and release here keeps and the watch measures anew every 50 ms: a measure is
+           a call for each free piece, 771 of them in the run of 26/12/2026, and with too little for a place's textures the renderer asks
+           thousands of times in a row) */
+        if (ask >= 0 && est >= 0 && floor_mb && hos_ps5_ask_refused(want_mb, (uint64_t)est >> 20, floor_mb)) return (int32_t)0x8002000c;
         const int measure = length >= ((size_t)16 << 20) || est < (int64_t)((floor_mb + want_mb + 64) << 20);
-        if (measure && floor_mb && hos_ps5_memory_free(&direct, &flexible, &largest) && direct < floor_mb + want_mb) {
+        const int known = measure && floor_mb && hos_ps5_memory_free(&direct, &flexible, &largest);
+        if (known && ask >= 0 && hos_ps5_ask_refused(want_mb, direct, floor_mb)) return (int32_t)0x8002000c;
+        if (known && direct < floor_mb + want_mb) {
             hos_ps5_trail("memory: STOPPING THE TITLE: an allocation of %llu MiB of direct memory (asked from %p, thread %d) would leave "
                           "%lld MiB free (floor %llu, %llu free now): the title ends itself before the console runs out "
                           "(HOOKSHOT_PS5_MEMORY_FLOOR_MB)",
@@ -449,14 +457,15 @@ void hos_ps5_heap_pieces_line(char *buf, size_t cap) {
     hos_heap_pieces_stats(&p);
     const uint64_t n = __atomic_load_n(&heap_refusal.n, __ATOMIC_RELAXED);
     if (cap) buf[0] = 0;
-    if (!p.made && !p.refused && !p.full && !p.map_failed && !p.bad && !n) return;
+    if (!p.made && !p.refused && !p.full && !p.map_failed && !p.bad && !n && !p.driver_made && !p.ask_refused) return;
     snprintf(buf, cap, "%llu now (%llu MiB in %llu pieces), %llu made (%llu pieces, the smallest %llu KiB), %llu given back; not made: "
                        "%llu (no pieces large enough), %llu (no slot), %llu (a piece not mapped), %llu calls refused; the heap refused "
-                       "%llu blocks (the last %llu KiB)",
+                       "%llu blocks (the last %llu KiB); the driver's: %llu now (%llu MiB), %llu made, %llu asks refused for the floor",
              (unsigned long long)p.blocks, (unsigned long long)(p.bytes >> 20), (unsigned long long)p.pieces, (unsigned long long)p.made,
              (unsigned long long)p.pieces_made, (unsigned long long)p.smallest_kib, (unsigned long long)p.given_back,
              (unsigned long long)p.refused, (unsigned long long)p.full, (unsigned long long)p.map_failed, (unsigned long long)p.bad,
-             (unsigned long long)n, (unsigned long long)(heap_refusal.bytes >> 10));
+             (unsigned long long)n, (unsigned long long)(heap_refusal.bytes >> 10), (unsigned long long)p.driver_blocks,
+             (unsigned long long)(p.driver_bytes >> 20), (unsigned long long)p.driver_made, (unsigned long long)p.ask_refused);
 }
 /* (2026-11-11) dlmalloc's trim of every arena (ps5_heap_pieces.c), for the memory watch: the bytes the heap holds less after
    it, the arenas that gave something back, the heap's bytes after */

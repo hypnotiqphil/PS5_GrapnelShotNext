@@ -244,7 +244,8 @@ static Host host_v = {
 };
 static Host* host = &host_v;
 static bool async_on() { return false; }
-static const uint8_t* memory_as_submitted(uint64_t, const uint8_t* p, uint64_t, std::vector<uint8_t>&) { return p; }
+using ScratchBytes = std::vector<uint8_t>;   // (vk_internal.h: big ones out of the host heap on the console)
+static const uint8_t* memory_as_submitted(uint64_t, const uint8_t* p, uint64_t, ScratchBytes&) { return p; }
 @REPLAY@
 @TEXTURE@
 }
@@ -336,7 +337,7 @@ def threads_check(cxx, cc):
                      'thread_local int replay_pin_depth = 0;', 'thread_local DWORD_PTR replay_pin_prev = 0;',
                      block(replay, 'struct ReplayPin {') + ';'])
     texture = (ROOT / 'gpu/vk/vk_texture.cpp').read_text(encoding='utf-8')
-    gather = block(texture, 'const uint8_t* guest_bytes(uint64_t gpu, uint64_t n, std::vector<uint8_t>& scratch) {')
+    gather = block(texture, 'const uint8_t* guest_bytes(uint64_t gpu, uint64_t n, ScratchBytes& scratch) {')
     helpers = block(texture, 'void helper_thread_start() {') + '\n' if 'void helper_thread_start() {' in texture else ''
     escape = (ROOT / 'gpu/vk/cxx_escape.h')   # (the gather's helper threads: fork_join)
     escape = '#include "%s"\n' % escape.as_posix() if escape.exists() else ''

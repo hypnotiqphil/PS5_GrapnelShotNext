@@ -87,6 +87,9 @@ extern "C" void hos_ps5_trail(const char* fmt, ...);
 // comes first (HOOKSHOT_PS5_HEAP_STOP=0: not written). Weak: a link without the console's host layer writes the crash line only
 extern "C" void hos_ps5_heap_stop_line(const char* what) __attribute__((weak));
 extern "C" int64_t hos_ps5_free_estimate;   // (host/posix/ps5_early.c: the direct memory not given out, in bytes; -1 not known)
+extern "C" int hos_ps5_ask(int pieces);   // (host/posix/ps5.h: what this thread asks the driver for until the end may be refused; pieces: and be made of pieces)
+extern "C" int hos_ps5_ask_end(int slot);
+static constexpr int HOS_ASK_REFUSED = 2;
 namespace {
 [[noreturn]] void ps5_terminate() {
     static std::atomic<int> once{0};
@@ -180,6 +183,46 @@ static VKAPI_ATTR void VKAPI_CALL memory_properties_by_free(VkPhysicalDevice phy
     }
 }
 
+// ---- (ps5, Grapnel Shot Next, 2026-12-26) what VMA asks the driver for may be refused ----
+// On the console an allocation of direct memory that would leave less than the title's floor ended the title, whoever asked
+// (host/posix/ps5_platform.c's wrap of sceKernelAllocateDirectMemory). What VMA asks for can be done without: a capture's pages are read at
+// the replay, an image is not made this frame. So its calls are marked, and refused there with 32 MiB over the floor: those are the game's
+// and the host heap's, which cannot do without (RX_VK_ALLOC_REFUSE=0: the title ends, as before). And a call the driver has no memory for
+// although there is enough, but in small pieces, is made once more with leave to take those (ps5_heap_pieces.c; RX_VK_ALLOC_PIECES=0: not).
+// With RX_VK_ROOM_TEST_MB elsewhere: refused by what that says is free, with the console's floor
+static PFN_vkAllocateMemory driver_allocate = nullptr;
+#ifndef __PROSPERO__
+static uint64_t test_floor() {
+    const char* e = getenv("HOOKSHOT_PS5_MEMORY_FLOOR_MB");
+    return (e ? (uint64_t)strtoull(e, nullptr, 0) : 768) << 20;
+}
+#endif
+static VKAPI_ATTR VkResult VKAPI_CALL allocate_by_room(VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* callbacks,
+                                                       VkDeviceMemory* memory) {
+#ifdef __PROSPERO__
+    static const bool pieces = env_on_or("RX_VK_ALLOC_PIECES", 1);
+    const int asked = hos_ps5_ask(0);
+    VkResult r = driver_allocate(device, info, callbacks, memory);
+    const int said = hos_ps5_ask_end(asked);
+    if (r == VK_SUCCESS || !pieces || asked < 0 || (said & HOS_ASK_REFUSED)) return r;
+    if (const int again = hos_ps5_ask(1); again >= 0) {
+        r = driver_allocate(device, info, callbacks, memory);
+        hos_ps5_ask_end(again);
+    }
+    return r;
+#else
+    static std::atomic<uint64_t> refused{0};
+    const int64_t free = direct_free();
+    if (free >= 0 && (uint64_t)free < info->allocationSize + test_floor() + (32ull << 20)) {
+        if (const uint64_t n = ++refused; n <= 20 || n % 100 == 0)
+            logf("vk: an allocation of %llu MiB refused, %lld MiB free (RX_VK_ROOM_TEST_MB; %llu so far)", (unsigned long long)(info->allocationSize >> 20),
+                 (long long)(free >> 20), (unsigned long long)n);
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    return driver_allocate(device, info, callbacks, memory);
+#endif
+}
+
 /// Largest DEVICE_LOCAL heap size in bytes reported by Vulkan physical device memory properties.
 static uint64_t device_local_heap_bytes() {
     uint64_t heap = 0;
@@ -221,6 +264,11 @@ bool vma_init(PFN_vkGetInstanceProcAddr gipa) {
         if (driver_memory_properties) f.vkGetPhysicalDeviceMemoryProperties2KHR = memory_properties_by_free;
         logf("vk: allowance: what is used and what is free of the direct memory, less %llu MB (RX_VK_ALLOWED_FREE=0: what the driver says, "
              "which counts the largest free piece alone)%s", (unsigned long long)(allowed_keep() >> 20), driver_memory_properties ? "" : ": NOT asked");
+    }
+    if (console_memory() && env_on_or("RX_VK_ALLOC_REFUSE", 1)) {   // (above)
+        driver_allocate = (PFN_vkAllocateMemory)vkGetDeviceProcAddr(dev.device, "vkAllocateMemory");
+        if (driver_allocate) f.vkAllocateMemory = allocate_by_room;
+        logf("vk: allocations: one that would leave less than the memory floor is refused%s (RX_VK_ALLOC_REFUSE)", driver_allocate ? "" : ": NOT so, no entry");
     }
 #ifndef __PROSPERO__
     static const VmaDeviceMemoryCallbacks counted{

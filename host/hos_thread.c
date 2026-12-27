@@ -3583,7 +3583,7 @@ static DWORD WINAPI memory_watch_main(void *p) {
                 hos_ps5_memory_where(wh, sizeof wh, total > direct ? total - direct : 0);
                 hos_log("memory: %llu MiB in use: %s", (unsigned long long)(total - direct), wh);
                 {   /* (2026-11-11) the heap's blocks made of pieces and its refusals, once there is something to say */
-                    char hp[400];
+                    char hp[600];
                     hos_ps5_heap_pieces_line(hp, sizeof hp);
                     if (hp[0]) hos_log("memory: the host heap's blocks of pieces: %s", hp);
                 }

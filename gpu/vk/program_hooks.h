@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -63,10 +64,26 @@ struct Constant {
 /// the IR pass still checks whether the program has the fit that the curve replaces.
 class Words {
 public:
+    /// (Grapnel Shot Next) Whether a program's words are kept at all. Only a CURVE hook asks them, and the one that makes any is
+    /// the HDR tone curve's: a PS5 title's picture is SDR. They are 512 bytes to 32 KB for each of the game's fragment programs, as
+    /// it is made and again as it is drawn: 91 MiB of the heap after eleven places (pc-try/heap, 26/12/2026), for nothing there.
+    /// RX_VK_CURVE_WORDS=1 keeps them there too (a mod with a curve of its own needs them), =0 nowhere
+    static bool kept() {
+        static const bool on = [] {
+            const char* e = getenv("RX_VK_CURVE_WORDS");
+#ifdef __PROSPERO__
+            return e && *e && *e != '0';
+#else
+            return !e || !*e || *e != '0';
+#endif
+        }();
+        return on;
+    }
+
     static Words of(const uint8_t* p, size_t n) {
         Words s;
         const size_t count = n / sizeof(uint32_t);
-        if (!count) return s;
+        if (!count || !kept()) return s;
         // Eight bits per input word, rounded up to a power of two. Preserve the old 4096-bit floor so a small shader
         // cannot newly match an earlier curve and shadow a later one.
         s.bits.resize(std::max<size_t>(64, std::bit_ceil((count + 7) / 8)));
