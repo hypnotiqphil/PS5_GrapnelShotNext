@@ -170,6 +170,13 @@ static void acc_words(const void *frame, int skip, uintptr_t out[ACC_DEPTH]) {
         if (v - (uintptr_t)&hos_ps5_guest_fault2 < 0x1000) break;
     }
 }
+/* (host/posix/ps5_relock.c) the same words as text */
+void hos_ps5_stack_words(const void *frame, char *out, size_t n) {
+    uintptr_t a[ACC_DEPTH];
+    acc_words(frame, 0, a);
+    if (n) *out = 0;
+    for (int i = 0, at = 0; i < ACC_DEPTH && a[i] && at >= 0 && (size_t)at < n; i++) at += snprintf(out + at, n - (size_t)at, " %#lx", (unsigned long)a[i]);
+}
 /* the site of those words in a table (the lock held): found, made, or the last one when the table is full */
 static struct acc_site *acc_site_of(struct acc_site *table, unsigned *count, const uintptr_t a[ACC_DEPTH]) {
     for (unsigned i = 0; i < *count; i++)

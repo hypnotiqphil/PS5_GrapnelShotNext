@@ -2965,12 +2965,13 @@ bool held_write(uint64_t gpu, const void* src, uint64_t n) {
     held_mem.writes_n++;
     return pieces([](uint64_t a, uint64_t guest, const uint8_t* b, uint32_t k) { return held_mem.writes.keep(a, guest, b, k), true; });
 }
-/// (vk_bank.cpp pointer_table's idea of a pointer) where the pool a word points into begins
-uint64_t pool_pointed_at(uint64_t v) {
+/// (vk_bank.cpp pointer_table's idea of a pointer) where the pool a word points into begins: start(v)
+template <class Start> uint64_t pool_pointed_at(uint64_t v, Start&& start) {
     if ((v & 3) || v < (1ull << 32) || v >= (1ull << 40) || !host->gpu_guest(v)) return 0;
-    return gpu_pool_start(v);
+    return start(v);
 }
 } // namespace
+static uint64_t pool_start_held(uint64_t gpu);   // (gpu_pool_start with pools_mu held already, below)
 void memory_ahead_want(bool on) { tl_ahead = on, ahead_wanted.store(on, std::memory_order_release); }
 bool memory_ahead_now() { return held_now(); }
 void memory_ahead_begin() {
@@ -2986,7 +2987,7 @@ void memory_ahead_end(bool signalled, bool all) {
         const uint8_t* const base = host->guest_base();
         held_mem.reads.look(all, [&](const record_ahead::Reads::One& o) -> const uint8_t* {
             return guarded_copy(now, base + o.guest, o.n) ? now : nullptr;
-        }, pool_pointed_at, [](const record_ahead::Reads::One& o) { return host->page_written((uint32_t)(o.guest >> kPageShift)) != 0; });
+        }, [](uint64_t v) { return pool_pointed_at(v, gpu_pool_start); }, [](const record_ahead::Reads::One& o) { return host->page_written((uint32_t)(o.guest >> kPageShift)) != 0; });
     }
     held_mem.writes.each([](uint64_t gpu, const void* b, uint32_t n) { guest_cpu_write(gpu, b, n); });
     held_mem.writes.clear();
@@ -3007,7 +3008,8 @@ void memory_ahead_look(record_ahead::Reads::Found& f) {
         // (written since, and that capture could not copy it: guest memory is read there from now on)
         if (cur_take_gen && page_gen(page) == cur_take_gen && guarded_copy(now, host->guest_base() + o.guest, o.n)) return now;
         return nullptr;
-    }, pool_pointed_at);
+    // (pools_mu is held. On the PS5, 27/12/2026: gpu_pool_start took it again for a pointer outside the pool it had found last, and the title ended there)
+    }, [](uint64_t v) { return pool_pointed_at(v, pool_start_held); });
 }
 bool memory_ahead_learn(const record_ahead::Reads::Found& f) { return held_mem.learned.add(f.diffs); }
 void memory_ahead_forget(HeldCounts& c) {
@@ -6689,16 +6691,21 @@ uint64_t gpu_pool_end(uint64_t gpu) {
     const Pool* p = pool_of(gpu, 1);
     return p ? p->hi : 0;
 }
-uint64_t gpu_pool_start(uint64_t gpu) {   // (EvilOOT) where it begins
+static uint64_t pool_start_held(uint64_t gpu) {   // (pools_mu held)
     uint64_t lo, hi;
     if (guest_span_cached(gpu, &lo, &hi)) return lo;
-    std::lock_guard lk(pools_mu);
     if (game_pool_of(gpu, lo, hi)) {
         guest_span_store(gpu, lo, hi);
         return lo;
     }
     const Pool* p = pool_of(gpu, 1);
     return p ? p->lo : 0;
+}
+uint64_t gpu_pool_start(uint64_t gpu) {   // (EvilOOT) where it begins
+    uint64_t lo, hi;
+    if (guest_span_cached(gpu, &lo, &hi)) return lo;
+    std::lock_guard lk(pools_mu);
+    return pool_start_held(gpu);
 }
 /// (longshot) How much of [gpu, gpu + n) from gpu on one import can hold: up to the end of the game pool holding gpu, since
 /// pool_lookup takes a range inside one pool only (and for a virtual pool's address, from 1 TB, only as far as the host maps it

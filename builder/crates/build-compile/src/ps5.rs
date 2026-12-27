@@ -49,7 +49,7 @@ pub const HOST_LEFT_OUT: [&str; 9] = [
 ];
 
 /// host/posix's files the console compiles: the Win32 calls on POSIX and SDL's display as on Linux, and the console's own.
-pub const POSIX_SOURCES: [&str; 22] = [
+pub const POSIX_SOURCES: [&str; 23] = [
     "win32_posix.c",
     "display_sdl.c",
     "linux_stubs.c",
@@ -72,10 +72,14 @@ pub const POSIX_SOURCES: [&str; 22] = [
     "ps5_rust_libc.c",
     "ps5_tls.c",
     "ps5_gpu_submit.c",
+    "ps5_relock.c",
 ];
 
 /// host/posix/ps5_gpu_submit.c's wraps: the driver's submits and suspend points, made by a thread of their own.
 const GPU_SUBMIT_WRAPS: [&str; 2] = ["sceAgcDriverSubmitDcb", "sceAgcSuspendPoint"];
+
+/// host/posix/ps5_relock.c's wraps: std::mutex::lock and std::mutex::unlock, so that a lock its holder takes again does not end the title.
+const RELOCK_WRAPS: [&str; 2] = ["_ZNSt3__15mutex4lockEv", "_ZNSt3__15mutex6unlockEv"];
 
 /// host/posix/ps5_compile_heap.c's wraps: the heap's allocations and its segments' return, the driver's compiles.
 const COMPILE_HEAP_WRAPS: [&str; 9] = [
@@ -590,6 +594,7 @@ fn link_steps(
     args.extend(COMPILE_HEAP_WRAPS.iter().map(|w| format!("--wrap={w}")));
     args.extend(SHADER_CACHE_WRAPS.iter().map(|w| format!("--wrap={w}")));
     args.extend(GPU_SUBMIT_WRAPS.iter().map(|w| format!("--wrap={w}")));
+    args.extend(RELOCK_WRAPS.iter().map(|w| format!("--wrap={w}")));
     for n in ["mutex_init", "mutex_destroy", "cond_init", "cond_destroy", "rwlock_init", "rwlock_destroy"] {
         args.push(format!("--wrap=pthread_{n}"));
     }
