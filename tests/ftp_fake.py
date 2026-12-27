@@ -193,6 +193,15 @@ class Handler(socketserver.StreamRequestHandler):
         os.mkdir(self.path(arg))
         self.reply("226 Directory created")   # (ftpsrv cmd.c: 226, not 257)
 
+    def c_RNFR(self, arg):
+        self.renamed = self.path(arg)
+        os.stat(self.renamed)
+        self.reply("350 Awaiting new name")
+
+    def c_RNTO(self, arg):
+        os.replace(self.renamed, self.path(arg))   # (rename(2): one that is there is taken the place of)
+        self.reply("226 Path renamed")   # (ftpsrv cmd.c)
+
     def c_RMD(self, arg):
         os.rmdir(self.path(arg))
         self.reply("226 Directory deleted")   # (ftpsrv cmd.c: 226, not 250)
