@@ -20,6 +20,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <unistd.h>
+#include "ps5_flush.h"
 #include "ps5_relaunch.h"
 
 int sceSystemServiceLoadExec(const char *path, const char *const *argv);
@@ -28,10 +29,9 @@ void hos_ps5_exit(int code) __attribute__((noreturn));
 void mkwvk_close_asked(void);   /* (gpu/vk/vk_main.cpp: the renderer's close hook, linked in the same eboot) */
 void hos_ps5_mic_end(void);     /* (lot 86, host/posix/hos_sdl_ps5.c: the microphone's port closed, its thread ended) */
 
-static void say(const char *line) {
-    hos_log("%s", line);
-    hos_log_flush();
-}
+/* (the stage trail, which has a file and a thread of its own. The log's queue flushed after each line took its whole limit of 2 s every time, the game still logging: 8 s of a Quit) */
+void hos_ps5_trail(const char *fmt, ...);
+static void say(const char *line) { hos_ps5_trail("%s", line); }
 static HANDLE close_done;
 static DWORD WINAPI close_main(LPVOID unused) {
     (void)unused;
@@ -55,14 +55,13 @@ static int close_work(unsigned wait_ms) {
     return done;
 }
 static int load_exec(const char *path) {
-    fflush(NULL);
+    hos_ps5_flush_streams(kHosPs5FlushWaitMs);
     return sceSystemServiceLoadExec(path, NULL);
 }
 static void sleep_ms(unsigned ms) { sceKernelUsleep(ms * 1000u); }
 static void exit_title(void) { hos_ps5_exit(0); }
 /* (the last way out: whatever keeps the usual one up, a stream's lock at its flush, the call or the shell. What there was to keep is kept by then: the close work
-   and the options came first) */
-void hos_ps5_trail(const char *fmt, ...);
+   and the options came first. The system counts it as a crash) */
 static DWORD WINAPI end_main(LPVOID ms) {
     sceKernelUsleep((uint32_t)(uintptr_t)ms * 1000u);
     hos_ps5_trail("quit: the title is still there %u s after the shell was asked to close it: it ends by itself", (unsigned)(uintptr_t)ms / 1000);

@@ -1141,11 +1141,11 @@ void catchReturnFromMain(int status) {
     hos_log_flush();
     hos_ps5_exit(status);
 }
+#include "ps5_flush.h"
 void hos_ps5_exit(int code) {
     hos_ps5_trail("exit: hos_ps5_exit(%d): the title asks the shell to close it", code);
-    fprintf(stderr, "ps5: exit %d: the shell closes the title\n", code);
-    fflush(NULL);
-    hos_ps5_trail("exit: what was written is out, the shell is asked now");
+    const int out = hos_ps5_flush_streams(kHosPs5FlushWaitMs);   /* (ps5_flush.h: never waited for longer) */
+    hos_ps5_trail("exit: what was written is %s, the shell is asked now", out ? "out" : "not all out (a stream's writer has it)");
     const int r = sceSystemServiceLoadExec("exit", NULL);
     hos_ps5_trail("exit: the shell answered %#x", (unsigned)r);   /* (its caller may have a last way out: ps5_relaunch.c end_later) */
     for (;;) sceKernelUsleep(100000);

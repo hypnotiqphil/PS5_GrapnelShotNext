@@ -23,7 +23,7 @@
 enum { kHosPs5CloseWaitMs = 15000, kHosPs5AcceptWaitMs = 5000, kHosPs5EndWaitMs = 8000 };
 
 typedef struct HosPs5Relaunch {
-    void (*say)(const char *line);       /* a line of the log, flushed */
+    void (*say)(const char *line);       /* a line of the stage trail */
     int (*close_work)(unsigned wait_ms); /* the close work, waited for wait_ms at most: 1 done, 0 not done in time */
     int (*load_exec)(const char *path);  /* sceSystemServiceLoadExec(path, NULL): returns only when it did not end this process */
     void (*sleep_ms)(unsigned ms);
