@@ -41,6 +41,26 @@ compiler that can't read it builds the renderer without it.
 One profile for every build for now. It ages rather than breaks: a function changed since the recording is compiled as
 if there were no profile, the rest keep theirs. Record it again before a release, and when the renderer has changed much.
 
+**Grapnel Shot Next, 2026-12-28: recorded anew for the PS5's way of drawing**, and the profile described below under it for
+what the tours never ran. A function's record is kept by its shape, and the PS5 port had changed the busiest ones: of what
+is counted in vk_draw.cpp the profile before fitted 60 % on the PS5, in vk_replay.cpp 60 %, vk_shader.cpp 31 %; the new
+one 99.8, 99.8 and 100 %. Two tours of six places each (Castle Town, Kakariko, Hyrule Field, Kokiri Forest, Goron City,
+Zora's Domain as the child; Kakariko, Hyrule Field, the Gerudo Fortress, Zora's Fountain, Castle Town, Death Mountain
+Trail as the adult), 35 s in each, on a PC, Linux, Ryzen 5 2600, with the PS5's settings: the compute fallback, the
+descriptors by push, a frame recorded ahead of the game's signal. No GPU: its driver answers and draws nothing, which the
+renderer does not notice; what it does for a frame is what is counted. Clang 23.1.5; put together without llvm-profdata
+(a tool of ours that writes the same file). Where both have a function in the same shape the old counts are scaled to the
+new recording's (0.13) and only shapes the tours never ran come from the old one (1,871).
+
+- Measured, Castle Town, 2,522 draws a frame, the render thread's work a frame: the same source 19.02 ms with the profile
+  before and 16.87 with one recorded the same way (two runs each). With the changes since: 15.25 ms, 48.6 million cycles
+  for 60.8.
+- A function with an `#ifdef __PROSPERO__` in it has another shape there than on a PC, and a recording made on a PC says
+  nothing of it: keep such lines in a function of their own where the renderer is busy.
+- Not yet: the dungeons, and anything a GPU's own answers decide (occlusion queries, the native mesh path).
+
+The profile before it:
+
 Recorded: the 2026-11-14 profile below merged with a 2026-12-06 one, `llvm-profdata merge` (LLVM 23.1.5). A function
 keeps a record for each shape it had, so the build takes the one that matches its code: the new recording's for what
 changed since, the old one's for what did not (the compute fallback's draw path among them). One record of the old
