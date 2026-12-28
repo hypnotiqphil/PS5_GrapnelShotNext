@@ -65,6 +65,7 @@ CONSOLE_CACHE = "radv-shader-cache"
 PREPARED = "next-shaders.json"   # (the package's build: which preparation the shader files beside it are of, next_build.py)
 SENT_BY = "next-sent.txt"
 GROWS = ("hookshot_programs.bin", "hookshot_programs.idx", "hookshot_pipelines.bin", CONSOLE_CACHE + "/")   # (what the console adds to as it plays)
+PROGRAMS_FILE, PROGRAMS_INDEX, LIGHT = GROWS[0], GROWS[1], "hookshot_programs.light"   # (LIGHT: those programs without their code, by their places in that very file)
 BLOCK = 1 << 20
 PROGRAMS = (".bin", ".prx", ".sprx", ".elf")   # (what of the title the PS5 loads as a program: let_run)
 HELPER_WAIT = 20.0   # (seconds the FTP server sent to the console has to answer)
@@ -486,6 +487,15 @@ def last_settings(state, host):
     return Journal(state, host).settings.get(host)
 
 
+def same_places(console, index):
+    """Whether the console's program file has its programs where the one of this index has them: each has added at its end alone"""
+    a = console.read(REMOTE_DATA + "/" + PROGRAMS_INDEX)
+    with open(index, "rb") as f:
+        b = f.read()
+    n = min(len(a), len(b))
+    return n > 16 and a[:n] == b[:n]
+
+
 def grown(console, build, there):
     """The shader files that stay as the console has them: it has this very preparation's already and has added to them since. there: its data folder"""
     top = os.path.join(build, "data")
@@ -499,7 +509,12 @@ def grown(console, build, there):
     files = {rel: size for rel, size in local_tree(top).items() if rel.startswith(GROWS)}
     # (made again on the PC the same preparation is a little larger: some programs are in it twice. A file that is far smaller there is one the console
     # started over, as it does for a title of another stamp)
-    return set(files) if all(there.get(rel, -1) >= size * 0.9 for rel, size in files.items()) else set()
+    if not all(there.get(rel, -1) >= size * 0.9 for rel, size in files.items()):
+        return set()
+    if LIGHT in there:
+        return set(files) | {LIGHT}
+    # (a console from before that file: it alone goes there, if it is of the programs as they lie there; else all of them do, once)
+    return set(files) if not os.path.isfile(os.path.join(top, LIGHT)) or same_places(console, os.path.join(top, PROGRAMS_INDEX)) else set()
 
 
 def env_text(old, nup_at, log_udp=None, sets=()):

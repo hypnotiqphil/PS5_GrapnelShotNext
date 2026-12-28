@@ -146,6 +146,30 @@ class Send(unittest.TestCase):
         self.assertEqual(stored[-1], "/data/grapnel-next/" + sn.PREPARED)
         self.assertEqual(self.there("data/grapnel-next/user/save/0001/game_data.sav"), b"my save")
 
+    def test_the_programs_without_their_code(self):
+        """The small file (light_programs.h) names places in the very program file it was made of: it goes to a console from before it alone where the
+        programs there lie as here, and with all of them where not; one there already stays with the programs it is of"""
+        light, theirs = "data/hookshot_programs.light", "/data/grapnel-next/hookshot_programs.light"
+        self.go()
+        self.played()
+        index = "data/grapnel-next/hookshot_programs.idx"
+        write(self.there(index) + b"added", self.jail, *index.split("/"))
+        write(b"small file", self.out, *light.split("/"))
+        self.assertEqual(self.go(), [theirs])
+        self.assertTrue(self.there("data/grapnel-next/hookshot_programs.bin").endswith(b"what the console added"))
+        self.assertEqual(self.go(), [])
+        # (the same programs made again on this PC, in another order: the console's files belong together)
+        write(os.urandom(200000), self.out, "data", "hookshot_programs.idx")
+        write(b"another one", self.out, *light.split("/"))
+        self.assertEqual(self.go(), [])
+        self.assertEqual(self.there("data/grapnel-next/hookshot_programs.light"), b"small file")
+        # (and none there: it would name none of its programs)
+        os.remove(os.path.join(self.jail, "data", "grapnel-next", "hookshot_programs.light"))
+        stored = self.go()
+        for n in ("hookshot_programs.bin", "hookshot_programs.idx", "hookshot_programs.light"):
+            self.assertIn("/data/grapnel-next/" + n, stored)
+            self.assertEqual(self.there("data/grapnel-next/" + n), self.here("data/" + n))
+
     def test_interrupted(self):
         with self.assertRaises((OSError, EOFError, sn.ftplib.Error)):
             self.go(cut=100000)

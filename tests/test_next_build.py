@@ -20,6 +20,7 @@ import io
 import json
 import os
 import subprocess
+import struct
 import sys
 import tempfile
 import unittest
@@ -74,6 +75,9 @@ with open("cache/longshot_programs.idx", "ab") as f:
     for k in ((3, 1, 2) if first else (2,)):   # (a second run writes some program again)
         f.write(struct.pack("<QQI", k, 100, 0))
 open("cache/longshot_pipelines.bin", "ab").write(b"notes")
+if not os.path.exists(os.path.join(parts, "no-light")):   # (the programs without their code: its head, which says how many)
+    n = (os.path.getsize("cache/longshot_programs.idx") - 16) // 20
+    open("cache/longshot_programs.light", "wb").write(struct.pack("<4sIQ16sQQQQ", b"GNLP", 1, 0, b"", n, 0, 0, 0))
 open("radv-shader-cache/mesa_shader_cache_db/part0/mesa_cache.db", "ab").write(b"compiled")
 print("@@done shaders")
 '''
@@ -170,10 +174,19 @@ class Build(unittest.TestCase):
         self.assertEqual((self.go()[0], self.runs()), (0, 2))
         self.assertEqual(os.path.getsize(self.at("data", "hookshot_programs.idx")), 16 + 4 * 20)
         self.assertEqual(json.loads(self.read("data", "next-shaders.json")), named)
+        self.assertEqual(self.read("data", "hookshot_programs.light")[32:40], struct.pack("<Q", 4))
         # and when one of its files is gone
         os.remove(self.at("data", "hookshot_pipelines.bin"))
         self.assertEqual((self.go()[0], self.runs()), (0, 3))
         self.assertTrue(self.read("data", "hookshot_pipelines.bin"))
+        # the programs without their code gone, as in a build of the version before: made. A tool that ends without them: none, and not an old one
+        os.remove(self.at("data", "hookshot_programs.light"))
+        self.assertEqual((self.go()[0], self.runs()), (0, 4))
+        self.assertTrue(os.path.exists(self.at("data", "hookshot_programs.light")))
+        self.put("", "no-light")
+        self.tool("3")
+        self.assertEqual((self.go()[0], self.runs()), (0, 5))
+        self.assertFalse(os.path.exists(self.at("data", "hookshot_programs.light")))
 
     def test_a_build_of_the_version_before(self):
         # (told apart, so the window offers the update and not to send it)

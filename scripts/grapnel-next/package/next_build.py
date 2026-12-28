@@ -30,6 +30,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -455,6 +456,16 @@ def same_file(src, dst):
         shutil.copyfile(src, dst)
 
 
+def light_records(path):
+    """How many programs a file of programs without their code names (gpu/vk/light_programs.h, Head); 0: it is none"""
+    try:
+        with open(path, "rb") as f:
+            magic, _version, _stamp, _uuid, records = struct.unpack("<4sIQ16sI", f.read(36))
+    except (OSError, struct.error):
+        return 0
+    return records if magic == b"GNLP" else 0
+
+
 def settings(path=SETTINGS):
     out = {}
     with open(path, encoding="utf-8") as f:
@@ -492,7 +503,7 @@ def prepared_from(facts, env, data):
 def prepared_there(data, was):
     """Whether what the record tells of (its shaders' part) still lies in data, whole"""
     sizes = {"hookshot_programs.bin": was.get("programs_bytes"), "hookshot_programs.idx": was.get("index_bytes"),
-             "hookshot_pipelines.bin": was.get("notes_bytes")}
+             "hookshot_pipelines.bin": was.get("notes_bytes"), send_next.LIGHT: was.get("light_bytes")}
     try:
         db = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(os.path.join(data, "radv-shader-cache")) for f in fs if f == "mesa_cache.db")
         return all(v and os.path.getsize(os.path.join(data, k)) == v for k, v in sizes.items()) and db > 0 and db == was.get("driver_bytes") and \
@@ -569,6 +580,15 @@ def prepare_shaders(p, out, say, bar):
     same_file(programs, os.path.join(data, "hookshot_programs.bin"))
     same_file(index, os.path.join(data, "hookshot_programs.idx"))
     same_file(notes, os.path.join(data, "hookshot_pipelines.bin"))
+    # (the programs without their code, the tool's last step: what lets the PS5 read 13 MB for them and not a gigabyte. Without it it reads them whole)
+    light, light_size = os.path.join(run, "cache", "longshot_programs.light"), 0
+    if light_records(light) >= (index_size - 16) // 20 * 0.99:   # (one of an earlier preparation names fewer)
+        same_file(light, os.path.join(data, send_next.LIGHT))
+        light_size = os.path.getsize(light)
+    else:
+        say("log", text="the programs without their code were not made: the PS5 reads each whole")
+        if os.path.exists(os.path.join(data, send_next.LIGHT)):
+            os.remove(os.path.join(data, send_next.LIGHT))
     to, count = os.path.join(data, "radv-shader-cache"), 0
     shutil.rmtree(to, ignore_errors=True)
     for d, _, fs in os.walk(db):
@@ -586,7 +606,7 @@ def prepare_shaders(p, out, say, bar):
         json.dump({"stamp": facts["program_stamp"], "driver": facts["driver_build_id"], "compiled": COMPILED, "programs": len(keys),
                    "keys": hashlib.sha256(b"".join(keys)).hexdigest()}, f)
         f.write("\n")
-    write_record(out, shaders={"programs_bytes": size, "index_bytes": index_size, "notes_bytes": notes_size, "driver_bytes": count,
+    write_record(out, shaders={"programs_bytes": size, "index_bytes": index_size, "notes_bytes": notes_size, "light_bytes": light_size, "driver_bytes": count,
                                "stamp": facts["program_stamp"], "title": title_crc, "from": source})
     bar.at(GAME_S + SHADERS_S)
 
