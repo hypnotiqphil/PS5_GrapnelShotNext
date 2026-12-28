@@ -377,6 +377,8 @@ void memory_ahead_look(record_ahead::Reads::Found& f);   // (the reads against t
 /// The pages of what the look found are waited for from now on. false: that does not help with all of it (record_ahead::Learned)
 bool memory_ahead_learn(const record_ahead::Reads::Found& f);
 void memory_ahead_forget(HeldCounts& c);
+bool memory_read_before(uint64_t guest, uint64_t size, uint64_t done);   // (read_before.h: done is a recording's number)
+uint64_t vk_recording_next();      // (vk_replay.cpp, replay_mu held: the number of the recording being made)
 void guest_cpu_wrote(uint64_t gpu, uint64_t n);
 void memory_table_begin();                         // (longshot: a recording's page table changes held back for its upload commands)
 bool memory_table_flush();

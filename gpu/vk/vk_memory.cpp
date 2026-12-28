@@ -33,6 +33,7 @@
 #include "../../host/hos_tracy.h"   // (LONGSHOT_TRACY: the profiler's zones; nothing in any other build)
 #endif
 #include "vk_new.h"   // (NewNothrow)
+#include "read_before.h"   // (ps5: RX_VK_READ_BEFORE)
 #include "readback_early.h"  // (RX_VK_READBACK_EARLY's and RX_VK_LATE_DEFER's rules)
 #include "vk_texture.h"   // (upload_command_buffer)
 #include "vk_draw.h"      // (linux_pressure_shortfall)
@@ -2297,7 +2298,7 @@ void late_defer_cpu_read(uint32_t page, uint64_t gen, uint32_t slot, VmaAllocati
 extern uint64_t mem_replayed;   // (below: up to where the GPU has all of the work)
 namespace {
 // ---- (ps5, record_ahead.h) what the replay reads, writes and marks while its work is held (RX_VK_RECORD_AHEAD) ----
-struct HeldMark { uint64_t lo, hi, value, part; };   // (wb_pages_note's)
+struct HeldMark { uint64_t lo, hi, value, part, seq; };   // (wb_pages_note's; seq: the recording's)
 struct {
     std::atomic<bool> on{false};      // (set and cleared under replay_mu; asked by the render thread, tl_ahead)
     record_ahead::Reads reads;        // (replay_mu, as the rest)
@@ -2326,7 +2327,7 @@ thread_local record_ahead::Cover* tl_cover = nullptr;   // (memory_read_under's)
 void held_mark(const HeldMark& k) {
     std::vector<HeldMark>& m = held_mem.marks;
     for (size_t i = m.size(); i > 0 && i + 6 > m.size(); i--)
-        if (const HeldMark& o = m[i - 1]; o.lo == k.lo && o.hi == k.hi && o.value == k.value && o.part == k.part) return;
+        if (const HeldMark& o = m[i - 1]; o.lo == k.lo && o.hi == k.hi && o.value == k.value && o.part == k.part && o.seq == k.seq) return;
     m.push_back(k);
 }
 /// 0: unreadable, 1: already read, 2: look in the capture under pools_mu. For a validated
@@ -2747,10 +2748,17 @@ template <class F> bool wb_edge_take(uint64_t p, uint32_t ra, uint32_t rb, F&& t
     }
     return true;
 }
-void wb_pages_note(uint64_t guest_lo, uint64_t guest_hi, uint64_t value, uint64_t part) {
-    if (!value || guest_hi <= guest_lo) return;
-    if (held_now()) return held_mark({guest_lo, guest_hi, value, part});   // (record_ahead.h: given at the signal)
+read_before::Marks before_marks;   // (wb_pages_mu: read_before.h, with RX_VK_RECORD_AHEAD alone)
+uint64_t before_done = 0;          // (wb_pages_mu: the last recording a read found done)
+void wb_pages_note(uint64_t guest_lo, uint64_t guest_hi, uint64_t value, uint64_t part, uint64_t seq = 0) {
+    if (guest_hi <= guest_lo) return;
+    const bool given = ahead_wanted.load(std::memory_order_relaxed);   // (read_before.h: every write counts there, one with no value too)
+    if (!value && !given) return;
+    if (given && !seq) seq = vk_recording_next();
+    if (held_now()) return held_mark({guest_lo, guest_hi, value, part, seq});   // (record_ahead.h: given at the signal)
     std::lock_guard lk(wb_pages_mu);
+    if (given) before_marks.give(guest_lo, guest_hi, seq, before_done);
+    if (!value) return;
     if (wb_spans_on()) {   // (before the pages' values: what a page held is its rest)
         constexpr uint64_t kBytes = 1ull << kPageShift;
         const uint64_t first = guest_lo >> kPageShift, last = (guest_hi - 1) >> kPageShift;
@@ -2994,7 +3002,7 @@ void memory_ahead_end(bool signalled, bool all) {
     held_mem.writes.clear();
 }
 void memory_ahead_marks() {
-    for (const HeldMark& m : held_mem.marks) wb_pages_note(m.lo, m.hi, m.value, m.part);
+    for (const HeldMark& m : held_mem.marks) wb_pages_note(m.lo, m.hi, m.value, m.part, m.seq);
     held_mem.marks.clear();
 }
 void memory_ahead_look(record_ahead::Reads::Found& f) {
@@ -3013,6 +3021,12 @@ void memory_ahead_look(record_ahead::Reads::Found& f) {
     }, [](uint64_t v) { return pool_pointed_at(v, pool_start_held); });
 }
 bool memory_ahead_learn(const record_ahead::Reads::Found& f) { return held_mem.learned.add(f.diffs); }
+/// (read_before.h) Whether a read of [guest, guest + size) comes before the GPU, done with the recording `done`, can have come to its first write there
+bool memory_read_before(uint64_t guest, uint64_t size, uint64_t done) {
+    std::lock_guard lk(wb_pages_mu);
+    before_done = std::max(before_done, done);
+    return read_before::not_begun(before_marks.first(guest, guest + size, done), done);
+}
 void memory_ahead_forget(HeldCounts& c) {
     c.reads += held_mem.reads.kept(), c.reads_apart += (int64_t)held_mem.reads.size(), c.reads_left_out += held_mem.reads.left_out();
     c.writes += held_mem.writes_n, c.late += held_mem.late_n;
@@ -6934,8 +6948,8 @@ bool readback_in_place_part_on() {
 void note_direct_write(Pool& p, uint64_t off, uint64_t size) {   // (pools_mu held)
     p.direct_write_epoch = mirror_epoch;
     early_in_place_write(p.lo + off, p.lo + std::min(off + size, p.hi - p.lo), mem_rec_value);   // (RX_VK_READBACK_EARLY)
-    if (size <= (1u << 20))   // (EvilBoyce: GPU results written in place; small ones: the readbacks are)
-        wb_pages_note(p.lo + off, p.lo + std::min(off + size, p.hi - p.lo), mem_rec_value, 0);
+    // (EvilBoyce: GPU results written in place; small ones: the readbacks are. A large one has no value: no read waits for it alone)
+    wb_pages_note(p.lo + off, p.lo + std::min(off + size, p.hi - p.lo), size <= (1u << 20) ? mem_rec_value : 0, 0);
 }
 
 BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {

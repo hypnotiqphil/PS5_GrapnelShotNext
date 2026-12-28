@@ -105,7 +105,7 @@ def main():
         if needle not in wanted:
             raise SystemExit("vk_replay.cpp readback_late_wanted no longer has: " + needle)
     # (a range is read late only when its write-back is still pending and the rule names it; the wait is the other branch)
-    if "const bool late = pending && readback_late_wanted(size, newest);" not in inv or "if (pending && !late) {" not in inv:
+    if "bool late = pending && !reads_wait && readback_late_wanted(size, newest);" not in inv or "if (pending && !late) {" not in inv:
         raise SystemExit("invalidate no longer asks the late rule before its wait")
     # (the by-range notes take a lock at every readback: only with their switch)
     notes = inv[inv.index('static const bool log_ranges = env_on("RX_VK_LOG_READBACK_RANGES");'):]

@@ -874,8 +874,8 @@ def main():
                          "command buffer wrote since its last barrier (shadow_sync_copy's shadows) is not ordered before its reads")
     fixture = (FIXTURE
                .replace('@WBPAGES@', block(text, 'struct WbPages {'))
-               .replace('@WBNOTE@', NOTHING_HELD + text[text.index('bool wb_spans_on() {'):text.index('void wb_pages_note(uint64_t guest_lo, uint64_t guest_hi, uint64_t value, uint64_t part) {')] +
-                        block(text, 'void wb_pages_note(uint64_t guest_lo, uint64_t guest_hi, uint64_t value, uint64_t part) {'))   # (and what it calls: RX_VK_WB_SPANS)
+               .replace('@WBNOTE@', NOTHING_HELD + text[text.index('bool wb_spans_on() {'):text.index('void wb_pages_note(uint64_t guest_lo, uint64_t guest_hi, uint64_t value, uint64_t part, uint64_t seq = 0) {')] +
+                        block(text, 'void wb_pages_note(uint64_t guest_lo, uint64_t guest_hi, uint64_t value, uint64_t part, uint64_t seq = 0) {'))   # (and what it calls: RX_VK_WB_SPANS)
                .replace('@SECTION@', section(text, "// ---- the late pages' fix (longshot, 2026-11-13) ----", 'bool late_fix_pipe_ready() {'))
                .replace('@CAPTURE@', block(text, 'struct Capture {'))
                .replace('@BUILD@', block(text, 'bool late_fix_build(Capture& c) {'))

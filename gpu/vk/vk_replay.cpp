@@ -653,6 +653,7 @@ void wait_lost(const char* what, uint64_t v) {
 }
 } // namespace
 uint64_t vk_timeline_completed() { return timeline ? completed() : 0; }
+uint64_t vk_recording_next() { return rec_seq + 1; }   // (submit_recording gives it, held or not)
 /// (ps5, Grapnel: the GPU trail's dump, from any thread, the stuck one's locks not taken: the three timelines as the driver gives
 /// them now. What a read does not answer stays ~0, "not known")
 void vk_trail_timelines(gt::Now& now) {
@@ -4782,6 +4783,18 @@ void rb_ranges_log() {
          (long long)late, s.c_str());
 }
 void readback_fell_back(int what = 0);   // (the render thread's log)
+bool ra_wanted();   // (record_ahead.h: below)
+/// (ps5, read_before.h) Whether a read of a range that work not done yet writes comes before the GPU can have got to that write: it takes what is there, as on the console. Only where each recording
+/// is a submit of its own (RX_VK_BATCH_MAX=1, the PS5's): of several in one the GPU says nothing before the last. RX_VK_READ_BEFORE=0: every such read waits, as before
+bool comes_before_write(uint64_t guest, uint64_t size) {
+    static const bool on = [] {
+        const bool v = env_on_or("RX_VK_READ_BEFORE", 1) && ra_wanted() && rec_timeline && (!batch_on() || settings_start().batch_max == 1);
+        logf("vk: a read of what the GPU writes %s", v ? "takes what is there while the GPU has not got to that write (RX_VK_READ_BEFORE=0: waits for it)" : "waits for every write recorded before it, as before");
+        return v;
+    }();
+    uint64_t done = 0;
+    return on && vkGetSemaphoreCounterValue(dev.device, rec_timeline, &done) == VK_SUCCESS && memory_read_before(guest, size, done);
+}
 // ---- (longshot) RX_VK_LOG_EARLY_CHECK: what a read RX_VK_READBACK_EARLY let go would have missed against main's wait ----
 // sheep's probe (Bunny Hood #2: the reader held at the early part, then for the whole submission) saw the 0x3980 camera block change
 // after the early boundary in 269 of 745 compares, and could not tell the game's own writes from the GPU's; and the whole submission
@@ -5109,7 +5122,9 @@ void invalidate(uint64_t gpu, uint64_t size) {
                 vkGetSemaphoreCounterValue(dev.device, rec_timeline, &l_done);
             }
             const bool pending = v > completed(), newest = pending && v >= f0;
-            const bool late = pending && !reads_wait && readback_late_wanted(size, newest);   // (RX_VK_READBACK_LATE: read without its wait)
+            bool late = pending && !reads_wait && readback_late_wanted(size, newest);   // (RX_VK_READBACK_LATE: read without its wait)
+            static std::atomic<int64_t> st_before{0};
+            if (pending && !late && !reads_wait && !exact && comes_before_write(host->gpu_guest(gpu), size)) late = true, st_before++;   // (ps5, read_before.h: the GPU has not come to that write yet)
             if (rb_writers_on() && pending && !late && !rb_probe_only())
                 rb_diag_wait(gpu, size, rbd, whole, part, unforced && whole > completed());
             // (longshot) RX_VK_READBACK_EARLY (on where no pool has a mirror): pages written in place (the Steam Deck's every page) wait for
@@ -5197,9 +5212,9 @@ void invalidate(uint64_t gpu, uint64_t size) {
                 const int64_t n = waited.exchange(0);
                 logf("vk: readbacks of GPU results: %lld of 3000 waited for their write-back, %.2f ms each; %lld looked at the "
                      "stopped queues first, %lld waited for their submission's last part (guest memory read in place after theirs), "
-                     "%lld waited for their whole submission (their pages written in place, no mirror)",
+                     "%lld waited for their whole submission (their pages written in place, no mirror); %lld came before the GPU had got to their write (RX_VK_READ_BEFORE)",
                      (long long)n, n ? ns.exchange(0) / (double)n / 1e6 : 0.0, (long long)settled.exchange(0),
-                     (long long)held_back.exchange(0), (long long)in_place.exchange(0));
+                     (long long)held_back.exchange(0), (long long)in_place.exchange(0), (long long)st_before.exchange(0));
                 if (rb_writers_on()) rb_diag_report(), rb_release_report();
                 if (readback_early_on()) {
                     const int64_t e = st_early_waits.exchange(0), r = st_early_rec.exchange(0);

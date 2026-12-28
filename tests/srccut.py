@@ -224,7 +224,10 @@ def between(text, start, end, where=None, unique=True):
 # is held, so each does what it did without RX_VK_RECORD_AHEAD. With it: tests/test_record_ahead.py
 NOTHING_HELD = """
 namespace record_ahead { enum Kind : unsigned char { Search = 0, Exact = 1 }; }
-struct HeldMark { uint64_t lo, hi, value, part; };
+struct HeldMark { uint64_t lo, hi, value, part, seq; };
+[[maybe_unused]] constexpr struct { bool load(std::memory_order) const { return false; } } ahead_wanted;   // (gpu/vk/read_before.h: no marks for the reads that come before a write. With them: tests/test_read_before.py)
+[[maybe_unused]] inline uint64_t vk_recording_next() { return 0; }
+namespace read_before { struct Marks { void give(uint64_t, uint64_t, uint64_t, uint64_t) {} }; }
 [[maybe_unused]] inline bool held_now() { return false; }
 [[maybe_unused]] inline void held_mark(const HeldMark&) {}
 [[maybe_unused]] inline void held_first(uint64_t, uint64_t) {}

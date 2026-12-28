@@ -112,6 +112,7 @@ static int in_place;   // (the waits for a whole submission whose pages were wri
 static uint64_t fence_handed;             // (the newest value handed out, as fence() when the readback begins)
 static readback_late::Rules late_rules;   // (RX_VK_READBACK_LATE: none set, until the checks of it)
 static bool readback_late_wanted(uint64_t size, bool newest) { return readback_late::wanted(late_rules, size, newest); }
+static bool comes_before_write(uint64_t, uint64_t) { return false; }   // (gpu/vk/read_before.h: tests/test_read_before.py)
 // (RX_VK_READBACK_EARLY, off here: tests/test_readback_early.py checks its wait)
 static bool readback_early_on() { return false; }
 static bool early_check_on() { return false; }
@@ -139,6 +140,7 @@ static uint64_t readback(uint64_t guest, uint64_t size) {
     const uint64_t f0 = fence_handed, gpu = guest;
     RbDiag rbd;
     const bool reads_wait = false;   // (blink_watch.h's test mode)
+    const bool exact = false;        // (RX_VK_READBACK_EXACT)
     /* CHOICE */
     (void)w;
     return waited_seq;
@@ -344,7 +346,7 @@ def main():
         "update_blocked no longer says whether a stopped queue waits on an event in guest memory"
     assert "const bool in_place_after = memory_in_place_part() > part;" in choice and "!in_place_after &&" in choice, \
         "the readback's part wait no longer gives way to guest memory read in place after its part"
-    assert "if (!parted && !part) in_place++;" in choice and "(long long)held_back.exchange(0), (long long)in_place.exchange(0));" \
+    assert "if (!parted && !part) in_place++;" in choice and "(long long)held_back.exchange(0), (long long)in_place.exchange(0), (long long)st_before.exchange(0));" \
         in replay, "the readback line no longer counts the waits for a whole submission whose pages were written in place"
     memory_src = memory
     # every place the guest pool's own buffer is handed to the GPU to read: bound, copied from, or given out whole

@@ -302,6 +302,11 @@ the stream for each of its draws) is then read half-way: that is no harm where t
 and only the rest of such a read is compared. A page where a read would have been another at the signal is waited for from
 then on, as `G(k-1)` was; a change no wait cures is the game's own, and costs a rest of 10 s, twice as long each time.
 
+The game's own reads of what the GPU writes are the other half. With frame k's marks there at `S(k)`, a read soon after it
+would wait for the whole of frame k, where it used to come first and take frame k-1's. So a read whose write the GPU
+cannot have begun (each recording reports its end; the writer lies more than two behind the last one done) takes what is
+there, as on the console (`RX_VK_READ_BEFORE`, `gpu/vk/read_before.h`; `=0`: it waits). Every other read waits as before.
+
 ### The waits
 
 | Wait | Where | Why |
