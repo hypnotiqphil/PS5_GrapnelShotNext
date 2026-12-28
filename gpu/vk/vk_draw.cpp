@@ -105,6 +105,7 @@
 #include "bounded_wait.h"   // (the load-at-create start's wait for its builds, bounded by their progress)
 #include "start_steps.h"    // (a first start's warm and load at create on the bar as one count)
 #include "quick_pipe.h"
+#include "scene_again.h"   // (Grapnel Shot Next: targets of a kind drawn in every frame)
 
 #include "vk_builtin_spv.h"   // (RX_VK_SHADER_DIR)
 #include "shaders/clear_f_frag_spv.h"
@@ -4333,7 +4334,8 @@ double pipe_wait_budget_ms() {
 /// the full one if a cache has it compiled, asked without compiling, else one made here without the driver's optimizer and
 /// into no cache, set as the entry's pipeline and not ready: the worker's full build replaces it. At most RX_VK_QUICK_MS a frame
 /// on each recording thread, but for a draw that cannot be left out (must). true: the entry has one to draw with
-bool quick_pipeline(PipeEntry& e, const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo, bool must) {
+/// (Grapnel Shot Next) caches_alone: none is made here, the caches are asked and the rest is a worker's, in its turn: a slow one put first would keep others' waiting (scene_again.h)
+bool quick_pipeline(PipeEntry& e, const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo, bool must, bool caches_alone = false) {
     const double budget_ms = quick_budget_ms(must);
     if (budget_ms <= 0 || program_modules_dropped(p)) return false;
     static thread_local quick_pipe::FrameBudget budget;
@@ -4352,6 +4354,14 @@ bool quick_pipeline(PipeEntry& e, const Program& p, const NvnState& s, const Tar
     };
     double quick_took = 0;
     const auto build = [&](bool& busy) -> VkPipeline {
+        if (caches_alone) {   // (once for a pipeline: quick_pipe::take)
+            static std::atomic<int64_t> left{0};
+            const int64_t n = ++left;
+            if (n <= 20 || n % 50 == 0)
+                logf("vk: a pipeline of %016llx is in no cache, for the scene's new picture: a worker compiles it, what it draws is left out until then (%lld so far; RX_VK_SCENE_AGAIN)",
+                     (unsigned long long)p.key, (long long)n);
+            return VK_NULL_HANDLE;
+        }
         // Unoptimized native task/mesh shaders can reset RADV during a load.
         if (dev.driver_id == VK_DRIVER_ID_MESA_RADV && p.mesh && !p.fallback) return VK_NULL_HANDLE;
         const double t0 = now_ms();
@@ -7569,6 +7579,35 @@ bool targets_persistent(const Targets& at) {
     return at.depth && at.depth->first_render_frame && at.depth->first_render_frame < now;
 }
 
+/// (Grapnel Shot Next, scene_again.h) The kinds of targets passes were begun on, and whether these, made this frame, are of one that the game draws in every frame
+scene_again::Kinds target_kinds;
+bool scene_again_on() {
+    static const bool on = [] {
+        const char* e = getenv("RX_VK_SCENE_AGAIN");
+#ifdef __PROSPERO__
+        const bool v = !e || !*e || !env_value_off(e);
+#else
+        const bool v = e && *e && !env_value_off(e);
+#endif
+        if (v) logf("vk: a see-through thing whose pipeline is in no cache does not hold up the scene's new picture (RX_VK_SCENE_AGAIN)");
+        return v;
+    }();
+    return on;
+}
+uint64_t targets_kind(const Targets& at) {
+    uint32_t formats[8];
+    for (int i = 0; i < at.n; i++) formats[i] = (uint32_t)at.color_format[i];
+    return scene_again::kind_of(at.width, at.height, (uint32_t)at.samples, (uint32_t)at.depth_format, formats, at.n);
+}
+/// A pass is begun on them
+void targets_counted(const Targets& at) {
+    if (scene_again::scene_sized(at.width, at.height, at.n, at.depth) && scene_again_on()) target_kinds.drawn(targets_kind(at), texture_frame_no());
+}
+/// (blended: the draw is laid over what others have drawn there)
+bool targets_again(const Targets& at, bool blended) {
+    return blended && scene_again::scene_sized(at.width, at.height, at.n, at.depth) && scene_again_on() && target_kinds.every_frame(targets_kind(at));
+}
+
 VkImageLayout depth_attachment_layout(bool samples_depth, bool writes_depth, bool open_read_only) {
     if (samples_depth && writes_depth) return VK_IMAGE_LAYOUT_GENERAL;
     if (samples_depth || (!writes_depth && open_read_only)) return VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
@@ -7588,6 +7627,7 @@ void begin_pass(VkCommandBuffer cmd, const Targets& at, VkImageAspectFlags depth
     }
     if (same) return;
     end_pass(cmd);
+    targets_counted(at);
     if (at.has_block_images) {
         full_barrier(cmd, "barrier (before BC slice loads)");
         for (int i = 0; i < at.n; i++)
@@ -12526,14 +12566,16 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     }
     if (!pe->ready.load(std::memory_order_acquire)) {
         const bool may_skip = !actor_turf && !always_wait && targets_persistent(at) && !writes_memory(p);
+        // (Grapnel Shot Next, scene_again.h: a see-through thing in the scene's new picture at an arrival, too, when its pipeline is in no cache)
+        const bool again = !may_skip && !actor_turf && !always_wait && targets_again(at, (s.color.blend_en & ((1u << at.n) - 1)) != 0) && !writes_memory(p);
         // (longshot, from Mako) one to draw with until the full build is done: from the caches, or quick (quick_pipeline). Else a
         // draw that may be left out first waits briefly for its build, moved to the queue's front (RX_VK_PIPE_WAIT_MS, off unless
         // set), and one that may not waits for it, running it here if no worker has (jobs_wait). RX_VK_PIPE_SKIP=0 waits for
         // every full pipeline, as it says: no quick one
         if (always_wait) {
             wait_for(pe->ready);
-        } else if (!pe->pipeline.load(std::memory_order_acquire) && !quick_pipeline(*pe, p, s, at, topo, !may_skip)) {
-            if (may_skip) {
+        } else if (!pe->pipeline.load(std::memory_order_acquire) && !quick_pipeline(*pe, p, s, at, topo, !may_skip, again)) {
+            if (may_skip || again) {
                 static thread_local quick_pipe::FrameBudget wait_budget;
                 const auto now_ms = [] {
                     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();

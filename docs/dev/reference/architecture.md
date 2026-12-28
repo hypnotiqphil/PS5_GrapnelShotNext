@@ -696,6 +696,11 @@ Each line below is enforced by a game-free check under `tests/` ([run the checks
   the pipeline cache). Intel's Windows driver on the Arc A-series answered `VK_ERROR_UNKNOWN` for optimized builds it made
   without the optimizer, and the GPU ASTC decoder was lost to it: every ASTC texture decoded on the CPU (#1874).
 - **Render conditions read reports from earlier in the same stream**, so they cannot be resolved at record time.
+- **A draw whose pipeline is not ready** is left out while a worker compiles it only when its targets hold an earlier frame's
+  picture; into targets made this frame the recording thread asks the caches, then compiles it itself without the optimizer
+  (`quick_pipe.h`). On the PS5 a see-through draw is left out of the scene's new picture too, for targets of a kind that the
+  game draws in every frame (`RX_VK_SCENE_AGAIN`, `scene_again.h`; `=0`: compiled there): four such compiles held the first
+  picture of Zora's Fountain up for 4 s.
 - **Mesh compute fallback pipelines** use a static vertex stride. Binding one invalidates dynamic strides, so the draw
   path drops both vertex-bind skip caches at that bind.
 

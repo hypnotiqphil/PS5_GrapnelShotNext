@@ -316,6 +316,14 @@ void cut_code(double want_ms) {
     check(quick_pipeline(n, p, s, at, 0, false) && calls.size() == 1 && calls[0].quick,
           "without pipelineCreationCacheControl the caches are not asked (the flag needs it)");
     dev.vk13.pipelineCreationCacheControl = true;
+    // (Grapnel Shot Next, for the scene's new picture: the caches alone. What they do not have is a worker's, asked for once)
+    PipeEntry w, v;
+    cache_has = true, calls.clear();
+    check(quick_pipeline(w, p, s, at, 0, true, true) && w.pipeline.load() && calls.size() == 1 && calls[0].asked, "the caches alone: what they have is drawn with");
+    cache_has = false, calls.clear();
+    check(!quick_pipeline(v, p, s, at, 0, true, true) && !v.pipeline.load() && calls.size() == 1 && calls[0].asked,
+          "the caches alone: what they do not have is not built here");
+    check(!quick_pipeline(v, p, s, at, 0, true, true) && calls.size() == 1, "the caches alone: asked once");
     // (the driver-fault gate busy: build_graphics says so; the entry is not marked tried, and a later draw gets one)
     PipeEntry b;
     gate_held = true, calls.clear();

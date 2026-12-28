@@ -69,8 +69,9 @@ struct PipeEntry {
 // (the census's first-use report, gpu/vk/vk_programs.h: off here)
 struct { bool on = false; void skipped() {} void pipeline(bool, bool) {} void pipeline_made(unsigned char) {} } use;
 struct { long long pipes_new = 0; } use_counters;
-struct Targets { bool persistent = true; };
-struct NvnState {};
+struct Targets { bool persistent = true; int n = 1; };
+struct NvnState { struct { unsigned blend_en = 0; } color; };
+unsigned blended;   // (what the draw's state says of blending: the targets it is on for)
 struct DrawArgs { bool indirect = true, mesh = false; int groups[3]{1, 1, 1}; int first_task = 0; void* occ_pool = nullptr; };
 #define VK_NULL_HANDLE nullptr
 enum OccNotBegun { kOccTaskBatches };   // (vk_draw.cpp's occlusion query guard: the task batches leave it unbegun)
@@ -126,11 +127,12 @@ bool jobs_wait(const std::atomic<bool>& ready) {
 }
 int jobs_pending() { return 0; }
 // (the quick path: what the fake quick_pipeline gives, the brief wait's budget, whether the build finishes within it)
-bool quick_gives, fast_pipeline, last_must;
+bool quick_gives, fast_pipeline, last_must, last_alone;
+bool again_kind, new_targets;   // (the targets are of a kind drawn in every frame; they were made this frame: scene_again.h)
 double brief_ms;
 int quick_calls, hurries, brief_waits;
-bool quick_pipeline(PipeEntry& e, const Program&, const NvnState&, const Targets&, int, bool must) {
-    ++quick_calls, last_must = must;
+bool quick_pipeline(PipeEntry& e, const Program&, const NvnState&, const Targets&, int, bool must, bool caches_alone = false) {
+    ++quick_calls, last_must = must, last_alone = caches_alone;
     if (quick_gives) e.pipeline.store(7);
     return quick_gives;
 }
@@ -148,6 +150,7 @@ bool jobs_wait_for(const std::atomic<bool>& ready, double) {
 }
 uint64_t texture_frame_no() { return 1; }
 bool targets_persistent(const Targets& at) { return at.persistent; }
+bool targets_again(const Targets&, bool blended) { return again_kind && blended; }
 bool exposure_log_on() { return false; }
 void exposure_note(NvnState&, const Program&) {}
 void ensure_layout(Program&) {}
@@ -156,7 +159,7 @@ int pipeline_topology(const Program&, int drawn) { return drawn; }
 PipeEntry* graphics_pipeline(const Program&, NvnState&, const Targets&, int, const unsigned char*) { return &pipe_entry; }
 @WRITES_MEMORY@
 void decision(const Program* cp, const Targets& at) {
-    NvnState s; DrawArgs d; int cmd = 0, topo = 0; unsigned char types[8]{};
+    NvnState s; s.color.blend_en = blended; DrawArgs d; int cmd = 0, topo = 0; unsigned char types[8]{};
     d.mesh = mesh_draw;
 @BLOCK@
     // Fake draw/consumer witness only: not actual GPU shader execution or resource binding.
@@ -220,10 +223,11 @@ int main() {
         const auto quick_case = [](const char* label, int kind, bool translated, bool gives, double brief, bool fast, int want_draws,
                                    int want_quick, bool want_must, int want_hurries, int want_pwaits, int want_twaits) {
             quick_gives = gives, brief_ms = brief, fast_pipeline = fast;
-            scenario(kind, translated, false, true, true, false);
+            scenario(kind, translated, false, !new_targets, true, false);
             const int before = failures;
             check(draws == want_draws, label);
             check(quick_calls == want_quick && (!want_quick || last_must == want_must), "quick_pipeline asked as expected");
+            check(!want_quick || last_alone == (new_targets && again_kind && blended && !kind), "the caches alone asked for the scene's new picture, and only for it");
             check(hurries == want_hurries && brief_waits == want_hurries, "the brief wait hurried and waited as expected");
             check(pipeline_waits == want_pwaits, "the full build waited for as expected");
             check(translation_waits == want_twaits, "a translation still waited out as before");
@@ -240,6 +244,16 @@ int main() {
         quick_case("skippable, none quick, not built within it: left out", 0, true, false, 100, false, 0, 1, false, 1, 0, 0);
         quick_case("memory writer, none quick: waits for the full build", 1, true, false, 100, false, 1, 1, true, 0, 1, 0);
         quick_case("untranslated: the translation waited out, then quick", 0, false, true, 100, false, 1, 1, false, 0, 0, 1);
+        // (Grapnel Shot Next) targets made this frame: of a kind that the game draws in every frame, and of any other
+        new_targets = again_kind = true, blended = 1;
+        quick_case("the scene's new picture, in a cache: drawn", 0, true, true, 0, false, 1, 1, true, 0, 0, 0);
+        quick_case("the scene's new picture, in no cache: left out, no wait", 0, true, false, 0, false, 0, 1, true, 0, 0, 0);
+        quick_case("the scene's new picture, a memory writer: waits for the full build", 1, true, false, 0, false, 1, 1, true, 0, 1, 0);
+        blended = 0;
+        quick_case("the scene's new picture, a solid thing in no cache: waits for the full build", 0, true, false, 0, false, 1, 1, true, 0, 1, 0);
+        blended = 1, again_kind = false;
+        quick_case("another new picture, in no cache: waits for the full build", 0, true, false, 0, false, 1, 1, true, 0, 1, 0);
+        new_targets = false, blended = 0;
         // a mesh fallback draw whose graphics pipeline is there and whose compute pipelines may not be
         const auto fallback_case = [](const char* label, int kind, bool persistent, bool waits, bool quick, int state, int want_draws,
                                       int want_asked) {
@@ -321,7 +335,7 @@ def main():
             complete = ("0 failures; fake CPU decision check only" in lines and
                         sum(l.startswith("PASS kind") for l in lines) == expected_cases)
             if mode is None and wait is None:   # (the quick path's cases run here)
-                complete = complete and sum(l.startswith("PASS quick") for l in lines) == 7
+                complete = complete and sum(l.startswith("PASS quick") for l in lines) == 12
                 complete = complete and sum(l.startswith("PASS fallback") for l in lines) == 7
             ok = result.returncode == 0 and complete
             print(f"RX_VK_PIPE_SKIP={mode if mode is not None else 'unset'} RX_VK_TRANSLATE_WAIT_MS={wait if wait is not None else 'unset'}: "
