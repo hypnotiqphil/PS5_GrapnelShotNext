@@ -1,7 +1,7 @@
 """A loading that does not end tells where it stands (host/posix/ps5_long_load.h, in hos_thread.c's ten-second report).
 
 Seen once on the PC (27/12/2026): pictures went on at 60 a second with five draws each, for good, and the log could not say which thread held the loading up. The watch asks the threads
-after 40 seconds of that, once a session; never in play, in a menu, in the loadings the console has (7 seconds at the most), before Link has been there (the title's movie), nor when the
+after 40 seconds of that, once a session; never in play, in a menu, in the loadings the console has (7 seconds at the most), before Link has been there, in a movie, nor when the
 pictures themselves stop, which the watch beside it is for. Then the source: the report calls it with its own period, the renderer's counts and the game's state.
 
 python -I -B tests/test_long_load.py [--cc clang]
@@ -26,7 +26,8 @@ static int tell(int reports, int frames, int draws, int link) {   /* that many r
 }
 static void fresh(void) { struct long_load z = {0}; s = z, p = d = 0; }
 int main(void) {
-    CHECK(tell(30, 600, 2, 0) == 0);                     /* the title's movie, no Link yet */
+    CHECK(tell(30, 600, 5, 0) == 0);                     /* the start, no Link yet */
+    CHECK(tell(60, 600, 2, 1) == 0 && tell(60, 600, 1, 1) == 0);   /* the title's movie after a game, any movie: one draw or two */
     CHECK(tell(60, 520, 1400, 1) == 0);                  /* play */
     for (int i = 0; i < 80; i++) {                       /* loadings: a report with next to no draws, two at the most, between play */
         CHECK(tell(1 + i % 2, 600, 5, 1) == 0);
