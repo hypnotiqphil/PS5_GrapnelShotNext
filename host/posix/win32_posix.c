@@ -647,7 +647,10 @@ HANDLE CreateThread(void *attr, SIZE_T stack, LPTHREAD_START_ROUTINE fn, void *a
        pipeline compiles need more than 1.5 MiB, PLAN.md's r8). Not freed when the thread ends: phase 4 (a reaper, as the
        platform's wrap has) */
     Reap *reap = NULL;
-    const SIZE_T want = stack ? (stack + 0xFFFF) & ~(SIZE_T)0xFFFF : (8u << 20);
+    /* (27/12/2026: two units of 64 KiB at the least, for the lowest one is the guard. A thread asked for with 64 KiB got a stack with nothing behind it, which is refused: the Quit's
+       last way out never started on the PS5) */
+    SIZE_T want = stack ? (stack + 0xFFFF) & ~(SIZE_T)0xFFFF : (8u << 20);
+    if (want < 2u << 16) want = 2u << 16;
     {
         void *base = hos_ps5_stack(want);
         if (!base) {

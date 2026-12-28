@@ -70,7 +70,7 @@ static DWORD WINAPI end_main(LPVOID ms) {
     _exit(0);
 }
 static void end_later(unsigned ms) {
-    const HANDLE t = CreateThread(NULL, 64u << 10, end_main, (LPVOID)(uintptr_t)ms, 0, NULL);
+    const HANDLE t = CreateThread(NULL, 1u << 18, end_main, (LPVOID)(uintptr_t)ms, 0, NULL);
     if (t) CloseHandle(t);
     else hos_log("quit: no thread for the last way out");
 }
