@@ -245,9 +245,9 @@ def harness():
     draw = (VK / "vk_draw.cpp").read_text(encoding="utf-8")
     shader = (VK / "vk_shader.cpp").read_text(encoding="utf-8")
     hits = cut(draw, "struct HandleHit {", "\n// (longshot) RX_VK_TRACE_TEX")
-    tls = re.search(r"TLS_OBJECT\(handle_hits, (.+)\)\s*$", hits, re.M)
+    tls = re.search(r"OWN_OBJECT\(handle_hits, (.+)\)\s*$", hits, re.M)
     if not tls:
-        raise SystemExit("handle_hits is no longer a TLS_OBJECT: update this check")
+        raise SystemExit("handle_hits is no longer an OWN_OBJECT: update this check")
     hits = hits[:tls.start()] + "inline %s& handle_hits() { static %s m; return m; }\n" % (tls.group(1), tls.group(1))
     view_of = cut(draw, "VkImageView texture_view_of(", "/// A uniform buffer's descriptor range")
     for name, text in (("vk_draw.cpp", draw), ("vk_shader.cpp", shader)):
@@ -255,8 +255,8 @@ def harness():
             raise SystemExit(f"{name} does not include flat_map.h")
     # (the thread's pipelines by key: pipe_fast.h's state, made for PipeEntry in vk_draw.cpp)
     pipe = (VK / "pipe_fast.h").read_text(encoding="utf-8")
-    for name, text, decl in (("vk_draw.cpp", draw, "TLS_OBJECT(handle_hits, FlatMap<"),
-                             ("vk_draw.cpp", draw, "TLS_OBJECT(pipe_fast_tls, pipe_fast::StateT<PipeEntry>)"),
+    for name, text, decl in (("vk_draw.cpp", draw, "OWN_OBJECT(handle_hits, FlatMap<"),
+                             ("vk_draw.cpp", draw, "OWN_OBJECT(pipe_fast_tls, pipe_fast::StateT<PipeEntry>)"),
                              ("pipe_fast.h", pipe, "FlatMap<uint64_t, PipeEntryT*> mine;")):
         if decl not in text:
             raise SystemExit(f"{name}: {decl} is gone")

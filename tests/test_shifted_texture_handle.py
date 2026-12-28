@@ -76,6 +76,7 @@ struct NvnState {};
 struct Stage {};
 static u32 stage_cbuf_word(const NvnState&, const Stage&, u32 bank, u32 offset) { return cbuf_word(bank, offset); }
 static u32 stage_handle(const NvnState&, const Stage&, u32 program, u32 index = 0) { return 0x100 + program + index; }
+static u32 handle_by_program(const NvnState& s, const Stage& st, u32 program, u32 index) { return stage_handle(s, st, program, index); }
 struct HostTranslateInfo { bool support_handle_table_arrays{}, dynamic{}; };
 static std::optional<ConstBufferAddr> cbuf_addr(const HostTranslateInfo& info) {
     return ConstBufferAddr{.index = 3, .offset = 8, .dynamic_offset = {.dynamic = info.dynamic}, .count = 1};

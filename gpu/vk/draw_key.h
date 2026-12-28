@@ -254,7 +254,9 @@ inline void words_store_all(const VkWriteDescriptorSet* w, size_t n, std::vector
         at[i] = (uint32_t)(o - out.data());
         *o++ = (uint64_t)x.descriptorType << 32 | x.dstBinding;
         if (x.pBufferInfo) {
-            std::memcpy(o, x.pBufferInfo, (size_t)c * sizeof *x.pBufferInfo), o += (size_t)c * 3;
+            if (c == 1) std::memcpy(o, x.pBufferInfo, sizeof *x.pBufferInfo);   // (of a known size: no call of the library's memcpy)
+            else std::memcpy(o, x.pBufferInfo, (size_t)c * sizeof *x.pBufferInfo);
+            o += (size_t)c * 3;
         } else if (x.pImageInfo) {
             for (uint32_t k = 0; k < c; k++) *o++ = (uint64_t)x.pImageInfo[k].sampler, *o++ = (uint64_t)x.pImageInfo[k].imageView;
         } else if (x.pTexelBufferView) {

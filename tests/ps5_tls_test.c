@@ -135,6 +135,35 @@ static double cost(void) {
     return best;
 }
 
+/* the render thread: known by its stack from its start on, at every depth it asks from, while others go by theirs; and none after it */
+static int deep(int k, int left) {
+    volatile char room[700];
+    memset((void *)room, k, sizeof room);
+    still(k);
+    const int s = left ? deep(k, left - 1) : 0;
+    still(k);
+    return s + room[left % 700];
+}
+static void *renders(void *p) {
+    const int k = (int)(intptr_t)p;
+    if (k & 1) fresh(), own(k);   /* (some asked for before) */
+    hos_ps5_tls_render_thread();
+    if (!(k & 1)) fresh(), own(k);
+    still(k);
+    CHECK(rt_table == mine() && rt_hi && on_rt_stack(stack_pointer() - 8));   /* (where a call from here has its) */
+    pthread_barrier_wait(&gate);
+    for (int i = 0; i < 40; i++) deep(k, i * 7 % 300);
+    CHECK(rt_hi - rt_lo > 200000 && rt_hi - rt_lo < RT_DEEPEST);
+    deep(k, 1500);   /* (past the deepest it is known at: the slow way, and right) */
+    CHECK(rt_hi - rt_lo < RT_DEEPEST);
+    uintptr_t by_record = 0;
+    for (uintptr_t i = 0; i < variables && i < TLS_VARS; i++) by_record += known[i].c->align > ALIGNS;
+    CHECK(by_record > 20 || by_record == TLS_VARS);   /* (what it asked for is found by the variables' own records) */
+    still(k);
+    return NULL;
+}
+static __attribute__((noinline)) void *costs_as_rt(void *p) { hos_ps5_tls_render_thread(); *(double *)p = cost(); return NULL; }
+
 static char said[400];
 static void start(const char *fast) { setenv("HOOKSHOT_PS5_TLS_FAST", fast, 1), hos_ps5_tls_start(said, sizeof said); }
 static int stop;
@@ -189,6 +218,29 @@ int main(int argc, char **argv) {
             found += tp_seen == dead;
             CHECK(left_behind == found);
         }
+    } else if (!strcmp(what, "render")) {
+        for (int k = 1; k < 9; k++) {
+            pthread_t t[20];
+            CHECK(!pthread_barrier_init(&gate, NULL, 20));
+            CHECK(!pthread_create(&t[0], NULL, renders, (void *)(intptr_t)(k + 50)));
+            for (int i = 1; i < 20; i++) CHECK(!pthread_create(&t[i], NULL, worker, (void *)(intptr_t)i));
+            for (int i = 0; i < 20; i++) CHECK(!pthread_join(t[i], NULL));
+            CHECK(!rt_table && !rt_hi);
+            pthread_barrier_destroy(&gate);
+            CHECK(!pthread_create(&t[0], NULL, brief, (void *)3) && !pthread_join(t[0], NULL));   /* (its stack is the next one's) */
+        }
+        /* one that ended without its destructors, and a thread of the host's on its stack */
+        pthread_t t;
+        CHECK(!pthread_create(&t, NULL, tells, NULL) && !pthread_join(t, NULL));
+        static Table left;
+        static int theirs = 666;
+        for (int i = 0; i < TLS_VARS; i++) left.data[i] = &theirs;
+        CHECK(variables > 20);
+        for (uintptr_t i = 0; i < variables && i < TLS_VARS; i++) { CHECK(known[i].c->align < ALIGNS); known[i].c->align = (uintptr_t)&theirs; }
+        rt_table = &left, rt_lo = 4096, rt_hi = (uintptr_t)-1;   /* (wherever it is, main's own asks too, until it starts) */
+        CHECK(!pthread_create(&t, NULL, tells, &left) && !pthread_join(t, NULL));
+        CHECK(value_seen == 42 && byte_seen == 9 && !rt_hi);
+        for (uintptr_t i = 0; i < variables && i < TLS_VARS; i++) CHECK(known[i].c->align < ALIGNS);
     } else if (!strcmp(what, "switch")) {
         pthread_t s;
         CHECK(!pthread_create(&s, NULL, switches, NULL));
@@ -200,8 +252,11 @@ int main(int argc, char **argv) {
         const double lib = cost();
         start("1");
         const double fast = cost();
-        printf("a lookup: %.2f ns by the thread library, %.2f ns by %s\n", lib, fast, by_self ? "pthread_self()" : "the thread pointer");
-        CHECK(fast < lib);
+        double stack = 0;
+        pthread_t t;
+        CHECK(!pthread_create(&t, NULL, costs_as_rt, &stack) && !pthread_join(t, NULL));
+        printf("a lookup: %.2f ns by the thread library, %.2f ns by %s, %.2f ns by the render thread's stack\n", lib, fast, by_self ? "pthread_self()" : "the thread pointer", stack);
+        CHECK(fast < lib && stack < lib);
         own(1000);   /* (it counted in one of them) */
     }
     still(1000);

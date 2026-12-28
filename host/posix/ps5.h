@@ -326,6 +326,7 @@ void hos_ps5_futex_force_fallback(int on);   /* (the probe's: the condition vari
 /* ---- (lot 62) HOS_TSC_CLOCK=1: QueryPerformanceCounter on the time stamp counter from this call on (host/posix/tsc_clock.h),
    called once when the settings are loaded (host/hos_main.c, stage 4); line: what was done, for the trail ---- */
 void hos_ps5_tsc_clock_start(char *line, size_t size);
+int hos_ps5_steady_tsc(void) __attribute__((weak));   /* (28/12/2026) 1: std::chrono::steady_clock reads it as well (host/posix/ps5_steady_clock.c) */
 
 /* ---- modules: no dlopen on the console (a title cannot load a module it brought). The libraries Linux loads at run time
    are linked into eboot.bin, and these name their entry points: "hookshot_vk" (mkwvk_init) and "vulkan-1" (RADV's
@@ -404,6 +405,7 @@ void hos_ps5_pthread_counts(char *buf, size_t cap);
    settings are read, a thread's first call, and a line for the scheduling report */
 void hos_ps5_tls_probe(void);
 void hos_ps5_tls_thread_starts(void);
+void hos_ps5_tls_render_thread(void);
 void hos_ps5_tls_start(char *line, size_t cap);
 void hos_ps5_tls_report(char *line, size_t cap);
 long hos_ps5_pthread_room(long most);

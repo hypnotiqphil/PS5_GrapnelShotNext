@@ -66,6 +66,7 @@
 #include <immintrin.h>
 #endif
 
+#include "copy_small.h"
 #include "vk_loader.h"
 #include "vk_new.h"   // (NewNothrow: the ring's and the arena's nothrow new keep their null at the commit limit)
 #if __has_include("longshot_env.h")
@@ -1500,7 +1501,8 @@ struct Enc {
         if (!p || !n) return nullptr;
         T* d = alloc<T>(n);
         if (!d) return nullptr;
-        std::memcpy(static_cast<void*>(d), p, sizeof(T) * n);
+        if (n == 1) std::memcpy(static_cast<void*>(d), p, sizeof(T));   // (one of it, nearly always: a copy of a known size, no call)
+        else copy_small(d, p, sizeof(T) * n);
         return d;
     }
     const void* dup_bytes(const void* p, size_t n) { return dup(static_cast<const uint8_t*>(p), n); }

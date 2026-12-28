@@ -137,7 +137,8 @@ def check_wiring(draw):
         raise SystemExit("draw_begin_recording does not read RX_VK_SPAN_HEAT_PLAIN for the recording")
     if 'host->ab_value("RX_VK_SPAN_HEAT_PLAIN", env)' not in block(draw, "void span_heat_plain_begin_recording() {"):
         raise SystemExit("RX_VK_SPAN_HEAT_PLAIN is not flipped by HOS_AB")
-    if "thread_local bool span_heat_plain = true;" not in draw:
+    own = draw[draw.index("struct DrawOwn {"):]
+    if "    bool span_heat_plain = true;" not in own[:own.index("\n};")]:   # (a member of the thread's one object: thread_own.h)
         raise SystemExit("vk_draw.cpp: span_heat_plain is not a thread_local, on by default")
 
 

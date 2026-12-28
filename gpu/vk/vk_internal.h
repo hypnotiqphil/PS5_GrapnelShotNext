@@ -1003,15 +1003,14 @@ inline int prof_pick(ProfThread& t) {   // (the weight: 8 one time in eight, els
     return t.rng >> 29 ? 0 : 8;   // (the top bits: xorshift's low ones are its weakest)
 }
 struct ProfScopeHot {
+    ProfThread& t;   // (kept: asked for again at its end, it was a call more on the console, three times a draw)
     int phase, k;
     int64_t t0, x0;
-    explicit ProfScopeHot(int p) : phase(p) {
-        ProfThread& t = prof_t;
+    explicit ProfScopeHot(int p) : t(prof_t), phase(p) {
         if (!t.open++) t.k = prof_pick(t);
         k = t.k, x0 = t.exact, t0 = k ? prof_now() : 0;
     }
     ~ProfScopeHot() {
-        ProfThread& t = prof_t;
         const int64_t x = t.exact - x0;   // (timed exactly inside: once, as it is)
         if (k) prof_ns[phase] += (prof_now() - t0 - x) * k + x;
         else if (x) prof_ns[phase] += x;

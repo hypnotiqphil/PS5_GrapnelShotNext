@@ -24,7 +24,8 @@ def main():
     parser.add_argument("--cxx", default="g++")
     args = parser.parse_args()
     source = (ROOT / "gpu/vk/vk_replay.cpp").read_text(encoding="utf-8")
-    cache = source[source.index("struct UbWord {"):source.index("// (a range an update does overlap:")]
+    cache = "\n".join([block(source, "struct UbWord {") + ";", "UbWord ub_words[128];", block(source, "uint32_t ub_word_index("),
+                       block(source, "bool ub_word_hit(")]) + "\n"
     fixture = r'''
 #include <algorithm>
 #include <array>

@@ -4918,7 +4918,7 @@ struct TlPool {
     Pool* p;
     uint64_t gen;
 };
-thread_local TlPool tl_pools[1024];   // (by 64 KB page, read without the lock)
+constinit thread_local TlPool tl_pools[1024]{};   // (by 64 KB page, read without the lock)
 
 Pool* pool_of(uint64_t guest, uint64_t size) {
     if (!size || size > UINT64_MAX - guest) return nullptr;

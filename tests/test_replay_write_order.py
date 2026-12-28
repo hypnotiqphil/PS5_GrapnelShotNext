@@ -492,6 +492,8 @@ def main():
             code.append(block(replay, marker))
     # (payload's out-of-line copy of a payload shorter than its type, where the source has one)
     payload_short = block(replay, "void payload_short(") + "\n" if "void payload_short(" in replay else ""
+    if "copy_small(" in payload_short:
+        payload_short = (ROOT / "gpu/vk/copy_small.h").read_text(encoding="utf-8").replace("#pragma once", "") + payload_short
     # (the pool table's entry and its lookups, which gpu_pool_piece takes its pool by)
     prefix = PREFIX.replace("@@NVN@@", clear[0]).replace("@@GUESTPOOL@@", block(memory, "struct GuestPool {"))
     source = (prefix.replace("@@BUFFERREF@@", block(internal, "struct BufferRef {")) +

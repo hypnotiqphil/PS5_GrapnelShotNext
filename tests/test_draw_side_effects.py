@@ -313,7 +313,9 @@ def main():
     has_live_turf = "actor_turf" in readiness
     turf_case = "actor_turf = true; scenario(0, false, false, true, false); actor_turf = false;" if has_live_turf else ""
     expected_cases = 33 + int(has_live_turf)
-    fixture = (FIXTURE.replace("@WRITES_MEMORY@", src[helper_start:helper_end]).replace("@BLOCK@", readiness)
+    skip_at = src.find("static bool translation_skip_wanted() {")   # (Grapnel Shot Next: draw()'s look at RX_VK_PIPE_SKIP, a function of its own)
+    skip_wanted = src[skip_at:src.index("\n}\n", skip_at) + 3] if skip_at >= 0 else ""
+    fixture = (FIXTURE.replace("@WRITES_MEMORY@", skip_wanted + src[helper_start:helper_end]).replace("@BLOCK@", readiness)
                .replace("@TURF_CASE@", turf_case)
                .replace("@TRANSLATE_WAIT_H@", header).replace("@QUICK_PIPE_H@", quick))
     with tempfile.TemporaryDirectory(prefix="draw-side-effects-") as tmp:

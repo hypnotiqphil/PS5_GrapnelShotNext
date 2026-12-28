@@ -721,7 +721,6 @@ struct EpochCounter {
 @UB_UPDATE_STRUCT@
 static std::deque<UbUpdate> ub_updates;
 static EpochCounter ub_list_epoch;
-static thread_local size_t ub_limit = SIZE_MAX;
 static size_t ub_first_of_recording = 0;
 static uint64_t rec_value_now = 1;
 static uint64_t memory_capture_view() {
@@ -772,6 +771,8 @@ static void run_tests() {
     CHECK(buf[0] == 1 && buf[1] == 2 && buf[2] == 3 && buf[3] == 4 && buf[4] == 0xAA);
 }
 } // namespace ub_test
+#undef ub_gen      // (vk_replay.cpp's names of its thread's object: what follows is another file's)
+#undef ub_limit
 
 // =========================================================================
 // Part D: DescWriter UBO skip parity in update_ubo_descriptors
@@ -981,9 +982,13 @@ def build_and_run(cxx, tmp):
     # Part C extractions (ub_overlay)
     ub_struct = block(replay_src, "struct UbUpdate {") + ";"
     ub_gap_fn = block(replay_src, "bool ub_gap(")
-    ub_cache_start = replay_src.index("struct UbGapCache {")
+    # (a thread's part of it in one object, thread_own.h, with the names of its members; then what works on them)
+    own_start = replay_src.index("struct UbGapCache {")
+    own_end = replay_src.index("\n", replay_src.index("#define ub_copies ", own_start)) + 1
+    ub_cache_start = replay_src.index("bool ub_gap8_on() {", own_end)
     ub_cache_end = replay_src.index("bool ub_read(", ub_cache_start)
-    ub_cache_and_overlay = replay_src[ub_cache_start:ub_cache_end]
+    own_header = (ROOT / "gpu/vk/thread_own.h").read_text(encoding="utf-8").replace("#pragma once", "")
+    ub_cache_and_overlay = own_header + replay_src[own_start:own_end] + replay_src[ub_cache_start:ub_cache_end]
 
     # Part D extractions (DescWriter + update_ubo_descriptors)
     desc_writer = block(draw_src, "struct DescWriter {") + ";"

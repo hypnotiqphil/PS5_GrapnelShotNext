@@ -17,6 +17,12 @@
    thing in main, has looked under a guard whether %fs:0 is the thread pointer; when it is not, or could not be tried, a thread
    is named by pthread_self(). HOOKSHOT_PS5_TLS_FAST=0: nothing changes, every ask goes by the thread library.
 
+   (2026-12-28) The render thread, which a full view waits for, is known by where its stack lies: from its start on
+   (hos_ps5_tls_render_thread) an ask whose stack pointer is between that and the lowest one it has asked from is its own, and the
+   variable's own record says where its one is: no call, no slot and no table, for some 500,000 asks a frame in Castle Town. What lies
+   between two places of one thread's stack is that thread's, and here every thread is on its own stack always (the console has no
+   sigaltstack; the game's fibers run on the game's threads). HOOKSHOT_PS5_TLS_STACK=0: as the others.
+
    No table may be left in a slot for the next thread at the same address. A thread's own goes with its destructors; the new
    ones that later destructors ask for are never put in a slot (is_ending: the thread library stops after 4 rounds, whatever is
    left). Should one be left all the same, by a thread that ended without its destructors, the host's threads look for it first of
@@ -53,7 +59,8 @@
 
 /* what the compiler makes of a thread_local (LLVM's lib/CodeGen/LowerEmuTLS.cpp) */
 typedef struct {
-    size_t size, align;
+    size_t size;
+    uintptr_t align;   /* its alignment, or, more than ALIGNS: where the render thread's own is (known[] has the alignment then) */
     union {
         uintptr_t index;   /* 0: not asked for yet */
         void *address;
@@ -61,6 +68,7 @@ typedef struct {
     void *value;   /* the initial value, NULL for zeros */
 } Control;
 
+#define ALIGNS ((uintptr_t)1 << 20)   /* (more than any alignment, less than any address) */
 typedef struct Table {
     uintptr_t tp;   /* whose: its thread pointer; 0: nobody's, or found by the thread library alone */
     struct Table *next;
@@ -80,6 +88,11 @@ static pthread_once_t once = PTHREAD_ONCE_INIT;
 static pthread_key_t key;
 static Table *pool;
 static long tables_now, tables_most, asked, no_slot, left_behind;   /* (for the report) */
+/* the render thread's: its table, and its stack from the lowest place it has asked from to where it began (rt_hi 0: none) */
+static Table *rt_table;
+static uintptr_t rt_lo, rt_hi;
+#define RT_DEEPEST ((uintptr_t)1 << 20)
+static struct { Control *c; uintptr_t align; } known[TLS_VARS];   /* (by a variable's number less one, from when it has that on) */
 
 #define LIKELY(x) __builtin_expect(!!(x), 1)
 #define COUNT(n, d) __atomic_add_fetch(&(n), (d), __ATOMIC_RELAXED)
@@ -88,6 +101,15 @@ static inline uintptr_t thread_pointer(void) {
     uintptr_t tp;
     __asm__("movq %%fs:0, %0" : "=r"(tp));
     return tp;
+}
+static inline uintptr_t stack_pointer(void) {
+    uintptr_t sp;
+    __asm__("movq %%rsp, %0" : "=r"(sp));
+    return sp;
+}
+static inline Table *rts_table(void) { return __atomic_load_n(&rt_table, __ATOMIC_ACQUIRE); }
+static inline int on_rt_stack(uintptr_t sp) {
+    return sp < __atomic_load_n(&rt_hi, __ATOMIC_ACQUIRE) && sp >= __atomic_load_n(&rt_lo, __ATOMIC_RELAXED);   /* (rt_hi first: with it seen, so is its rt_lo) */
 }
 /* who runs: both ways name one live thread and no other */
 static inline uintptr_t who(void) {
@@ -145,10 +167,20 @@ static void let_go(Table *t) {
     }
 }
 
+/* the render thread is no more: what the records say of its own goes with it */
+static void rt_gone(void) {
+    __atomic_store_n(&rt_hi, 0, __ATOMIC_RELEASE);   /* (the next thread's stack may lie where its was) */
+    __atomic_store_n(&rt_table, NULL, __ATOMIC_RELEASE);
+    uintptr_t n = __atomic_load_n(&variables, __ATOMIC_ACQUIRE);
+    for (uintptr_t i = 0; i < n && i < TLS_VARS; i++)
+        if (known[i].c) __atomic_store_n(&known[i].c->align, known[i].align, __ATOMIC_RELAXED);
+}
+
 /* the key's destructor. The table is nobody's first: what the heap or a later destructor asks for from here is a new table's */
 static void ends(void *p) {
     Table *t = (Table *)p;
     has_ended();
+    if (t == rts_table()) rt_gone();
     let_go(t);
     uintptr_t n = __atomic_load_n(&variables, __ATOMIC_ACQUIRE);
     if (n > TLS_VARS) n = TLS_VARS;
@@ -205,8 +237,9 @@ static void **place(Table *t, uintptr_t i) {
     return &t->more[i];
 }
 /* a variable's storage with its initial value; what malloc gave is kept in the word before it */
-static void *made(const Control *c) {
-    const size_t align = c->align < sizeof(void *) ? sizeof(void *) : c->align;
+static void *made(const Control *c, uintptr_t i) {
+    size_t align = i < TLS_VARS ? known[i].align : c->align;
+    if (align < sizeof(void *)) align = sizeof(void *);
     if (align & (align - 1)) abort();
     char *base = (char *)malloc(c->size + align - 1 + sizeof(void *));
     if (!base) abort();
@@ -216,13 +249,14 @@ static void *made(const Control *c) {
     else memset(p, 0, c->size);
     return p;
 }
-static __attribute__((noinline, cold)) void *slow(Control *c) {
+static __attribute__((noinline, cold)) void *slow(Control *c, uintptr_t sp) {
     uintptr_t i = __atomic_load_n(&c->object.index, __ATOMIC_ACQUIRE);
     if (!i) {
         pthread_mutex_lock(&lock);
         i = c->object.index;
         if (!i) {
             i = variables + 1;
+            if (i <= TLS_VARS) known[i - 1].align = c->align, known[i - 1].c = c;
             __atomic_store_n(&variables, i, __ATOMIC_RELEASE);   /* (before the index: ends() then frees what is made with it) */
             __atomic_store_n(&c->object.index, i, __ATOMIC_RELEASE);
         }
@@ -230,29 +264,46 @@ static __attribute__((noinline, cold)) void *slow(Control *c) {
     }
     Table *t = mine();
     void *p = *place(t, i - 1);
-    if (p) return p;
-    p = made(c);
-    *place(t, i - 1) = p;   /* (looked for again: the heap may have asked for variables of its own meanwhile) */
+    if (!p) p = made(c, i - 1), *place(t, i - 1) = p;   /* (looked for again: the heap may have asked for variables of its own meanwhile) */
+    if (t == rts_table()) {
+        if (sp < rt_lo && rt_hi - sp < RT_DEEPEST) __atomic_store_n(&rt_lo, sp, __ATOMIC_RELEASE);   /* (deeper than it has asked before) */
+        if (i <= TLS_VARS) __atomic_store_n(&c->align, (uintptr_t)p, __ATOMIC_RELAXED);
+    }
     return p;
 }
 
 __attribute__((hot, aligned(64))) void *__emutls_get_address(Control *c) {
-    if (LIKELY(__atomic_load_n(&on, __ATOMIC_RELAXED))) {
+    const uintptr_t sp = stack_pointer();
+    if (LIKELY(on_rt_stack(sp))) {
+        const uintptr_t p = __atomic_load_n(&c->align, __ATOMIC_RELAXED);
+        if (LIKELY(p > ALIGNS)) return (void *)p;
+    } else if (LIKELY(__atomic_load_n(&on, __ATOMIC_RELAXED))) {
         const uintptr_t i = __atomic_load_n(&c->object.index, __ATOMIC_ACQUIRE) - 1;
         if (LIKELY(i < TLS_VARS)) {
             const uintptr_t tp = who();
             Table *const t = __atomic_load_n(&slots[slot_of(tp)], __ATOMIC_ACQUIRE);
             if (LIKELY(t) && LIKELY(__atomic_load_n(&t->tp, __ATOMIC_RELAXED) == tp)) {
                 void *const p = t->data[i];
-                if (LIKELY(p)) return p;
+                if (LIKELY(p) && LIKELY(t != rts_table())) return p;   /* (the render thread's: it asks from deeper than before, slow notes that) */
             }
         }
     }
-    return slow(c);
+    return slow(c, sp);
+}
+
+/* The caller is the render thread, in the function it runs from here on */
+void hos_ps5_tls_render_thread(void) {
+    const char *e = getenv("HOOKSHOT_PS5_TLS_STACK");
+    if ((e && !strcmp(e, "0")) || !__atomic_load_n(&on, __ATOMIC_ACQUIRE) || rts_table()) return;
+    const uintptr_t top = (uintptr_t)__builtin_frame_address(0) + 16;   /* (the caller's stack pointer: what it calls begins below) */
+    __atomic_store_n(&rt_table, mine(), __ATOMIC_RELEASE);
+    __atomic_store_n(&rt_lo, top, __ATOMIC_RELEASE);   /* (before rt_hi: nothing lies between them until its first ask) */
+    __atomic_store_n(&rt_hi, top, __ATOMIC_RELEASE);
 }
 
 /* The start of a thread: a table left at its address by one that ended without its destructors is not its own */
 void hos_ps5_tls_thread_starts(void) {
+    if (on_rt_stack(stack_pointer())) rt_gone(), COUNT(left_behind, 1);
     if (!__atomic_load_n(&on, __ATOMIC_ACQUIRE)) return;
     for (Table **at; (at = slot_with(who()));) {
         let_go(__atomic_load_n(at, __ATOMIC_ACQUIRE));
@@ -297,10 +348,11 @@ void hos_ps5_tls_start(char *line, size_t cap) {
 /* For the scheduling report: how it goes. Asks past the slots are the ones that cost what they always did */
 void hos_ps5_tls_report(char *line, size_t cap) {
     snprintf(line, cap, "thread_locals %s: %lu variables, %ld threads have some (%ld at the most), %ld asks of the thread library, %ld of "
-             "them for want of a slot, %ld tables left behind", !__atomic_load_n(&on, __ATOMIC_RELAXED) ? "by the thread library"
+             "them for want of a slot, %ld tables left behind; the render thread by its stack: %lu KB of it", !__atomic_load_n(&on, __ATOMIC_RELAXED) ? "by the thread library"
              : __atomic_load_n(&by_self, __ATOMIC_RELAXED) ? "by pthread_self()" : "by the thread pointer",
              (unsigned long)__atomic_load_n(&variables, __ATOMIC_RELAXED), __atomic_load_n(&tables_now, __ATOMIC_RELAXED),
              __atomic_load_n(&tables_most, __ATOMIC_RELAXED), __atomic_load_n(&asked, __ATOMIC_RELAXED),
-             __atomic_load_n(&no_slot, __ATOMIC_RELAXED), __atomic_load_n(&left_behind, __ATOMIC_RELAXED));
+             __atomic_load_n(&no_slot, __ATOMIC_RELAXED), __atomic_load_n(&left_behind, __ATOMIC_RELAXED),
+             (unsigned long)(__atomic_load_n(&rt_hi, __ATOMIC_RELAXED) ? (__atomic_load_n(&rt_hi, __ATOMIC_RELAXED) - __atomic_load_n(&rt_lo, __ATOMIC_RELAXED) + 1023) >> 10 : 0));
 }
 #endif

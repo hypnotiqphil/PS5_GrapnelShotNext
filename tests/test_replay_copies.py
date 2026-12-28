@@ -31,6 +31,7 @@ FIXTURE = r"""
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+/* SMALL */
 /* SHORT */
 template <class T>
 /* FN */
@@ -74,14 +75,15 @@ def main():
     fn = block(replay, "T payload(const uint8_t* a, uint32_t bytes) {")
     if "if (bytes >= sizeof v) [[likely]]" not in fn or "payload_short(&v, a, bytes);" not in fn:
         raise SystemExit("FAIL: payload: a payload as long as T is copied at T's size, a shorter one by payload_short")
-    short = block(replay, "[[gnu::noinline, gnu::cold]] void payload_short(void* v, const uint8_t* a, uint32_t bytes) {")
+    short = block(replay, "[[gnu::noinline]] void payload_short(void* v, const uint8_t* a, uint32_t bytes) {")
+    small = (ROOT / "gpu" / "vk" / "copy_small.h").read_text(encoding="utf-8").replace("#pragma once", "")
     draw = (ROOT / "gpu" / "vk" / "vk_draw.cpp").read_text(encoding="utf-8")
     res = block(draw, "struct RecordingRes {")
     if "FlatMap<uintptr_t, std::pair<VkBuffer, uint64_t>> c1_at;" not in res:
         raise SystemExit("FAIL: RecordingRes: the c1 map is flat")
     with tempfile.TemporaryDirectory(prefix="replay-copies-") as temp:
         src, exe = Path(temp) / "copies.cpp", Path(temp) / "copies.exe"
-        src.write_text(FIXTURE.replace("/* SHORT */", short).replace("/* FN */", fn), encoding="utf-8")
+        src.write_text(FIXTURE.replace("/* SMALL */", small).replace("/* SHORT */", short).replace("/* FN */", fn), encoding="utf-8")
         subprocess.run([a.cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", str(src), "-o", str(exe)], check=True)
         r = subprocess.run([str(exe)], text=True, capture_output=True, timeout=20)
         if r.returncode:

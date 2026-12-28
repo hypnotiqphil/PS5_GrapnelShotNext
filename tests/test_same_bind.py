@@ -31,25 +31,28 @@ def main():
     p.add_argument("--cxx", default="g++")
     a = p.parse_args()
     source = (ROOT / "gpu" / "vk" / "vk_replay.cpp").read_text(encoding="utf-8")
-    handles = block(source, "bool handles_unchanged(")
+    handles = block(source, "bool handles_put(")
     bufs = block(source, "bool buf_unchanged(")
-    before(source, "case NOP_BIND_TEX:", "case NOP_STENCIL:", "handles_unchanged(", "s.bind_gen++")
+    before(source, "case NOP_BIND_TEX:", "case NOP_STENCIL:", "handles_put(", "s.bind_gen++")
     before(source, "case NOP_BIND_UBO:", "case NOP_BIND_TEX:", "buf_unchanged(", "s.bind_gen++")
     before(source, "case NOP_BIND_BUFS:", "case NOP_BIND_UBO:", "buf_unchanged(", "s.bind_gen++")
     before(source, "case NOP_BIND_PROGRAM:", "case NOP_BIND_STATE:", "std::memcmp(&s.prog", "s.bind_gen++")
     fixture = f'''#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #define CHECK(x) do {{ if (!(x)) {{ std::fprintf(stderr, "FAIL:%d %s\\n", __LINE__, #x); std::exit(1); }} }} while (0)
 {handles}
 {bufs}
 int main() {{
-    const uint64_t have[] = {{1, 2, 3}};
-    const uint64_t next[] = {{1, 2, 4}};
-    CHECK(handles_unchanged(have, have, 3));
-    CHECK(handles_unchanged(have, next, 0));
-    CHECK(!handles_unchanged(have, next, 3));
-    CHECK(!handles_unchanged(have, next, -1));
+    uint64_t have[] = {{1, 2, 3, 9}};
+    const uint64_t same[] = {{1, 2, 3}}, next[] = {{1, 2, 4}};
+    const auto at = [](const uint64_t* h) {{ return reinterpret_cast<const uint8_t*>(h); }};
+    CHECK(!handles_put(have, at(same), 3, 3));
+    CHECK(!handles_put(have, at(next), 0, 0) && !handles_put(have, at(next), -1, 0) && have[2] == 3);
+    CHECK(handles_put(have, at(next), 3, 3) && have[0] == 1 && have[1] == 2 && have[2] == 4 && have[3] == 9);
+    CHECK(!handles_put(have, at(next), 3, 3));
+    CHECK(handles_put(have, at(next), 3, 2) && have[1] == 2 && have[2] == 0 && have[3] == 9);   // (a recording that ends before its last handle)
     CHECK(buf_unchanged(1, 2, 0x1000, 64, 1, 2, 0x1000, 64));
     CHECK(!buf_unchanged(1, 2, 0x1000, 64, 1, 2, 0x2000, 64));
     CHECK(!buf_unchanged(1, 2, 0x1000, 64, 1, 3, 0x1000, 64));

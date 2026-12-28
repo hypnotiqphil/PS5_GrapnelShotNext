@@ -60,7 +60,7 @@ def main():
             bad.append("%d: %s (%s)" % (n, name, typ))
         else:
             light += 1
-    objects = len(re.findall(r"(?m)^TLS_OBJECT\(", text))
+    objects = len(re.findall(r"(?m)^(?:TLS|OWN)_OBJECT\(", text))   # (OWN_OBJECT: the same, its pointer in DrawOwn, thread_own.h)
     if objects < 10:
         raise SystemExit("only %d TLS_OBJECTs: the file's per-thread objects are not where this test looks" % objects)
     if bad:

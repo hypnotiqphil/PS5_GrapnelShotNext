@@ -137,6 +137,8 @@ extern std::atomic<uint32_t> g_table_check_unchecked;
 #include "mesh_conv.h"   // (RX_VK_MESH_CONV: the indirect mesh draws' ring slots and the batch at the game's barriers)
 #include "tex_desc_memo.h"   // (RX_VK_TEX_DESC_MEMO: per-thread 2-way memo for sampled texture descriptors)
 #include "pipe_fast.h"       // (RX_VK_PIPE_FAST: EDS3-aware 256x2 L1 pipeline cache & direct key computation)
+#include "handle_run.h"
+#include "thread_own.h"
 #include "ubo_ssbo_fast.h"   // (RX_VK_UBO_SSBO_FAST: g_ub_active bypass and 64x2-way L1 ReadSpanTable)
 #include "vk_dlssg.h"        // (dlssg_loaded for temporal scene gating)
 #include "xess_rules.h"      // (xess_rules::env_mode for temporal scene gating)
@@ -154,6 +156,7 @@ static bool route_scene_format(VkFormat f);   // (the FPS counter footer's, belo
 struct PointerEntry { uint64_t addr, size; };
 const PointerEntry* pointer_table(const NvnState& s, int stage);
 uint32_t stage_cbuf_word(const NvnState& s, const Stage& st, uint32_t index, uint32_t offset);   // (vk_shader.cpp)
+uint32_t compute_ssbo_table(const NvnState& s, uint32_t* count, uint32_t* layout_end);   // (vk_bank.cpp)
 uint64_t sampler_registrations_generation();   // (vk_bank.cpp: sampler_for's cache)
 namespace {
 // ---- (longshot) this file's per-thread objects that need a constructor or a destructor ----
@@ -190,6 +193,117 @@ T& tls_make(T*& slot) {
     inline __VA_ARGS__& name() {                                                      \
         __VA_ARGS__* p = name##_tls;                                                  \
         return p ? *p : tls_make(name##_tls);                                         \
+    }
+
+// ---- (Grapnel Shot Next) what a draw asks for of its thread, in one object (thread_own.h) ----
+// The members go by the names this file has always used for them. One with a constructor or a destructor is a pointer here, made at its
+// first use: OWN_OBJECT(name, type), else as TLS_OBJECT. A variable that few draws ask for stays a thread_local where it is used
+struct DrawOwn {
+    int ubo_ssbo_fast_mode = 1;
+    int draw_overhead_lean_mode = 1;
+    int tex_desc_memo_mode = 1;
+    int push_words_bulk_mode = 1;
+    int pipe_fast_mode = 1;
+    int mesh_mode = 0;   // (this recording's RX_VK_MESH_CONV: mesh_conv_begin_recording)
+    bool span_heat_plain = true;   // (RX_VK_SPAN_HEAT_PLAIN, read per recording: add_read_span_heat)
+    bool desc_span_fast_mode = true;
+    bool tex_desc_exact_stale = true;
+    bool g_cmd_fast = true;
+    bool fallback_pack_on = false;   // (RX_VK_FB_PACK, for the recording)
+    uint32_t tl_gp_log_div = 0;
+    uint64_t ubo_ssbo_fast_checks = 0, ubo_ssbo_fast_hits = 0, ubo_ssbo_fast_misses = 0, ubo_ssbo_fast_ub_bypasses = 0, ubo_ssbo_fast_mismatches = 0;
+    uint64_t tex_desc_checks = 0, tex_desc_hits = 0, tex_desc_misses = 0, tex_desc_mismatches = 0;
+    uint64_t push_words_checks = 0, push_words_mismatches = 0;
+    draw_overhead_lean::CheckStats draw_lean_stats{};
+    uint64_t ub_prog_key = 0;   // (the program whose descriptors build_descriptors is making: draw and dispatch set it)
+    uint64_t desc_build_seq = 0;   // (build_descriptors')
+    uint64_t desc_samp_seen = 0;   // (the samplers' generation when the build began)
+    uint64_t desc_destroy_seen = 0;   // (the eviction generation: destroy_later retires a view without touching any slot or sampler generation)
+    bool desc_fp_dummy = false;   // (some handle read 0)
+    bool desc_fp_on = false;   // (the build being made records its handles: Descriptor reuse on when it began)
+    bool grid_patch_want = false;
+    uint64_t grid_patch_at = UINT64_MAX;
+    VkBuffer grid_patch_buf = VK_NULL_HANDLE;   // (the stream c0 went to: the streams can move on)
+    const Texture* trace_tex_hit = nullptr;   // (RX_VK_TRACE_TEX)
+    uint32_t trace_tex_mask = 0;
+    VkFormat last_view_format = VK_FORMAT_UNDEFINED;   // (longshot: RX_VK_LOG_IMG, the view last made)
+    bool work_since_barrier = false;   // (GPU work recorded since the last full barrier: a dispatch orders after it)
+    uint64_t targets_serial = ~0ull;   // (the state's render targets resolved once per NOP_SET_RT)
+    bool rt_capture_only = false;
+    VkBuffer mesh_conv_buf = VK_NULL_HANDLE;   // (the converted records for the draw in progress)
+    uint64_t mesh_conv_off = 0;
+    VkBuffer fallback_draw_records = VK_NULL_HANDLE;   // (the last fallback_record's: its header is the draw's command)
+    VkDeviceSize fallback_draw_offset = 0;   // (where in it: a slice's, fallback_overlap.h; 0 otherwise)
+    VkBuffer fallback_batch_records = VK_NULL_HANDLE;   // (set while a batched draw is drawn at the batch's end)
+    bool fallback_no_batch = false;   // (a draw made again alone, its compute not kept: fallback_record refused it)
+    bool fallback_ask_only = false;   // (fallback_pipelines_from_caches)
+    bool fallback_no_wait = false;   // (draw(), for such a draw)
+    uint64_t cs_table_of = 0;   // (cs_ssbo_entry's: the program by its serial, where its table begins and how many entries it has)
+    uint32_t cs_table_at = 0, cs_table_n = 0;
+    ReadSpanTable tl_read_span_table{};
+    void *pipe_fast_tls_at = nullptr, *handle_hits_at = nullptr, *bank_cache_at = nullptr, *ub_reads_pending_at = nullptr, *dw_at = nullptr, *draw_sampled_at = nullptr, *gfx_sampled_at = nullptr, *gfx_depth_sampled_at = nullptr, *dump_written_at = nullptr, *dump_sampled_at = nullptr;
+    void *dump_inputs_at = nullptr, *desc_fp_at = nullptr, *tex_desc_memo_tls_at = nullptr, *pushed_at = nullptr, *pass_at = nullptr, *bound_at = nullptr, *fallback_batch_at = nullptr, *fallback_computes_at = nullptr, *fallback_kept_at = nullptr, *mesh_batch_of_at = nullptr;
+};
+THREAD_OWN(DrawOwn, draw_own)
+#define ubo_ssbo_fast_mode (draw_own().ubo_ssbo_fast_mode)
+#define draw_overhead_lean_mode (draw_own().draw_overhead_lean_mode)
+#define tex_desc_memo_mode (draw_own().tex_desc_memo_mode)
+#define push_words_bulk_mode (draw_own().push_words_bulk_mode)
+#define pipe_fast_mode (draw_own().pipe_fast_mode)
+#define mesh_mode (draw_own().mesh_mode)
+#define span_heat_plain (draw_own().span_heat_plain)
+#define desc_span_fast_mode (draw_own().desc_span_fast_mode)
+#define tex_desc_exact_stale (draw_own().tex_desc_exact_stale)
+#define g_cmd_fast (draw_own().g_cmd_fast)
+#define fallback_pack_on (draw_own().fallback_pack_on)
+#define tl_gp_log_div (draw_own().tl_gp_log_div)
+#define ubo_ssbo_fast_checks (draw_own().ubo_ssbo_fast_checks)
+#define ubo_ssbo_fast_hits (draw_own().ubo_ssbo_fast_hits)
+#define ubo_ssbo_fast_misses (draw_own().ubo_ssbo_fast_misses)
+#define ubo_ssbo_fast_ub_bypasses (draw_own().ubo_ssbo_fast_ub_bypasses)
+#define ubo_ssbo_fast_mismatches (draw_own().ubo_ssbo_fast_mismatches)
+#define tex_desc_checks (draw_own().tex_desc_checks)
+#define tex_desc_hits (draw_own().tex_desc_hits)
+#define tex_desc_misses (draw_own().tex_desc_misses)
+#define tex_desc_mismatches (draw_own().tex_desc_mismatches)
+#define push_words_checks (draw_own().push_words_checks)
+#define push_words_mismatches (draw_own().push_words_mismatches)
+#define draw_lean_stats (draw_own().draw_lean_stats)
+#define ub_prog_key (draw_own().ub_prog_key)
+#define desc_build_seq (draw_own().desc_build_seq)
+#define desc_samp_seen (draw_own().desc_samp_seen)
+#define desc_destroy_seen (draw_own().desc_destroy_seen)
+#define desc_fp_dummy (draw_own().desc_fp_dummy)
+#define desc_fp_on (draw_own().desc_fp_on)
+#define grid_patch_want (draw_own().grid_patch_want)
+#define grid_patch_at (draw_own().grid_patch_at)
+#define grid_patch_buf (draw_own().grid_patch_buf)
+#define trace_tex_hit (draw_own().trace_tex_hit)
+#define trace_tex_mask (draw_own().trace_tex_mask)
+#define last_view_format (draw_own().last_view_format)
+#define work_since_barrier (draw_own().work_since_barrier)
+#define targets_serial (draw_own().targets_serial)
+#define rt_capture_only (draw_own().rt_capture_only)
+#define mesh_conv_buf (draw_own().mesh_conv_buf)
+#define mesh_conv_off (draw_own().mesh_conv_off)
+#define fallback_draw_records (draw_own().fallback_draw_records)
+#define fallback_draw_offset (draw_own().fallback_draw_offset)
+#define fallback_batch_records (draw_own().fallback_batch_records)
+#define fallback_no_batch (draw_own().fallback_no_batch)
+#define fallback_ask_only (draw_own().fallback_ask_only)
+#define fallback_no_wait (draw_own().fallback_no_wait)
+#define tl_read_span_table (draw_own().tl_read_span_table)
+template <class T>
+[[gnu::noinline, gnu::cold]] T& own_make(void*& slot) {   // (as tls_make)
+    T* const made = new T();
+    slot = made;
+    tls_owned().push_back({made, &slot, [](void* p) { delete static_cast<T*>(p); }});
+    return *made;
+}
+#define OWN_OBJECT(name, ...)                                                                   \
+    inline __VA_ARGS__& name() {                                                                \
+        void*& at = draw_own().name##_at;                                                       \
+        return at ? *static_cast<__VA_ARGS__*>(at) : own_make<__VA_ARGS__>(at);                 \
     }
 
 // ---- (longshot) RX_VK_PROF_FINE=1: where a draw's time goes, finer than the frame line's phases, and what each draw does ----
@@ -3600,8 +3714,7 @@ thread_local PipeFast pipe_fast[2];
 
 static_assert(VK_SHADER_STAGE_VERTEX_BIT == pipe_fast::kVkStageVertexBit &&
               VK_SHADER_STAGE_FRAGMENT_BIT == pipe_fast::kVkStageFragmentBit);
-TLS_OBJECT(pipe_fast_tls, pipe_fast::StateT<PipeEntry>)
-thread_local int pipe_fast_mode = 1;
+OWN_OBJECT(pipe_fast_tls, pipe_fast::StateT<PipeEntry>)
 thread_local pipe_fast::Stats pipe_fast_flushed{};
 thread_local uint64_t pipe_fast_recordings = 0;
 std::atomic<uint64_t> st_pf_calls{0}, st_pf_l1_hits{0}, st_pf_l1_misses{0}, st_pf_mine_hits{0},
@@ -3615,8 +3728,8 @@ int parse_pipe_fast_env() {
 }
 
 void pipe_fast_flush_stats() {
-    if (!pipe_fast_tls_tls) return;
-    const pipe_fast::Stats& cur = pipe_fast_tls_tls->stats;
+    if (!draw_own().pipe_fast_tls_at) return;
+    const pipe_fast::Stats& cur = pipe_fast_tls().stats;
     pipe_fast::Stats& prev = pipe_fast_flushed;
     auto flush = [](std::atomic<uint64_t>& dst, uint64_t now, uint64_t& was) {
         const uint64_t d = now - was;
@@ -4799,11 +4912,45 @@ void guard_depth_comparison(VkImageView& view, Texture*& texture, VkFormat forma
     texture = nullptr;
 }
 
+/// (Grapnel Shot Next) A storage buffer's entry in a dispatch's c0, as stage_cbuf_word has its words one by one (vk_bank.cpp driver_bank_word).
+/// Where that table begins is the program's own, and asked for there at every word (a lock and a lookup each, 730 a frame in Castle
+/// Town). Here once, until another program's dispatch. False: not such an entry
+bool cs_ssbo_entry(const NvnState& s, const Stage& st, uint32_t index, uint32_t off, uint64_t& addr, uint64_t& size) {
+    if (index != 0 || st.nvn_stage != 5 || !s.prog.serial) return false;
+    DrawOwn& own = draw_own();
+    if (own.cs_table_of != s.prog.serial) {
+        own.cs_table_at = compute_ssbo_table(s, &own.cs_table_n, nullptr);
+        own.cs_table_n = std::min(own.cs_table_n, 16u), own.cs_table_of = s.prog.serial;
+    }
+    const uint32_t in = off - own.cs_table_at;
+    if (off < own.cs_table_at || (in & 15) || in / 16 >= own.cs_table_n || off + 16 > 0xA00) return false;
+    const nvn_p_bind_buf& e = s.ssbo[5][in / 16];
+    addr = e.addr, size = (uint32_t)e.size;
+    return true;
+}
+
+/// (Grapnel Shot Next) vk_shader.cpp's stage_handle, by handle_run.h
+uint32_t handle_by_program(const NvnState& s, const Stage& st, uint32_t program, uint32_t element) {
+    if (program >= st.info.handle_programs.size()) return 0;
+    return handle_run::run(st.info.handle_programs[program],
+                           [&](uint32_t index, uint32_t offset) { return stage_cbuf_word(s, st, index, offset); },
+                           [&](uint32_t binding, uint32_t offset) -> uint32_t {   // (its stage_storage_base and stage_storage_word)
+                               if (binding >= st.info.storage_buffers_descriptors.size()) return 0;
+                               const auto& d = st.info.storage_buffers_descriptors[binding];
+                               const uint32_t off = Shader::SimTurfStorageOrig(d);
+                               const uint64_t base = stage_cbuf_word(s, st, d.cbuf_index, off) | (uint64_t)stage_cbuf_word(s, st, d.cbuf_index, off + 4) << 32;
+                               uint32_t v = 0;
+                               if (base) ub_read(base + offset, &v, 4);
+                               return v;
+                           },
+                           element);
+}
+
 /// A handle word pair as the shader reads it (Eden's TexturePair: primary, optionally ORed with a secondary)
 template <class D>
 uint32_t handle_of(const NvnState& s, const Stage& st, const D& d, uint32_t k) {
     if constexpr (requires { d.handle_program; }) {   // (read from a storage buffer: its handle program's; of a table, element k's)
-        if (d.handle_program != ~0U) return stage_handle(s, st, d.handle_program, k);
+        if (d.handle_program != ~0U) return handle_by_program(s, st, d.handle_program, k);
     }
     const uint32_t step = 1u << d.size_shift;
     uint32_t h = stage_cbuf_word(s, st, d.cbuf_index, d.cbuf_offset + k * step);
@@ -4852,11 +4999,9 @@ struct HandleHit {
     uint32_t tex_id;  // (the texture's creation number, 0 for none: texture_still_resolved)
     VkFormat format;  // (the resolved view format, which can differ from the image format)
 };
-TLS_OBJECT(handle_hits, FlatMap<uint64_t, HandleHit>)
+OWN_OBJECT(handle_hits, FlatMap<uint64_t, HandleHit>)
 // (longshot) RX_VK_TRACE_TEX=<w>x<h>,...: each draw sampling a texture of that size is logged with its state, every 30th frame, 600 lines: a
 // model that does not show is found by its textures, and whether the game draws it, and how, read from the line
-thread_local const Texture* trace_tex_hit = nullptr;
-thread_local uint32_t trace_tex_mask = 0;
 bool trace_tex_wanted(const Texture* t) {
     static const std::vector<std::pair<uint32_t, uint32_t>> want = [] {
         std::vector<std::pair<uint32_t, uint32_t>> v;
@@ -4874,7 +5019,6 @@ bool trace_tex_wanted(const Texture* t) {
         if (t->width == want[i].first && t->height == want[i].second) trace_tex_mask |= 1u << i;
     return !want.empty() && trace_tex_mask == (1u << want.size()) - 1;   // (a draw with all of them)
 }
-thread_local VkFormat last_view_format = VK_FORMAT_UNDEFINED;   // (longshot: RX_VK_LOG_IMG, the view last made)
 bool log_img_wanted(uint64_t key) {   // (longshot) RX_VK_LOG_IMG=<key prefix,...>: its texture and image bindings, 8 times
     static const char* want = getenv("RX_VK_LOG_IMG");
     if (!want) return false;
@@ -4969,15 +5113,12 @@ struct BankCache {
     uint32_t grid[3]{};
     std::vector<uint8_t> bytes;
 };
-TLS_OBJECT(bank_cache, std::array<std::array<BankCache, kNvnStages>, 2>)   // [c0 or c2][NVN stage]: the last upload (draws in a row share most of it)
+OWN_OBJECT(bank_cache, std::array<std::array<BankCache, kNvnStages>, 2>)   // [c0 or c2][NVN stage]: the last upload (draws in a row share most of it)
 // An indirect dispatch's grid as its program reads it from c0+0..0xc. dispatch() fills it from guest
 // memory as the recording saw it, but the game's foliage culling chains write the next pass's group counts on the GPU in the same
 // frame: the program read stale counts (its own work bounds) and culled plants or kept last frame's. grid_patch_want: c0 gets an
 // upload of its own, grid_patch_at, into which dispatch() copies the 12 bytes of arguments on the GPU just before the dispatch,
 // as the console's hardware sees them
-thread_local bool grid_patch_want = false;
-thread_local uint64_t grid_patch_at = UINT64_MAX;
-thread_local VkBuffer grid_patch_buf = VK_NULL_HANDLE;   // (the stream c0 went to: the streams can move on)
 
 int desc_reuse_level();   // (below: RX_VK_DESC_REUSE and the Descriptor reuse row)
 /// (longshot) Whether a uniform buffer is copied into the stream as submitted rather than bound where the game keeps it
@@ -4997,7 +5138,7 @@ int ub_read_batch_mode() {
     }();
     return mode;
 }
-TLS_OBJECT(ub_reads_pending, std::vector<SubmittedRead>)   // (the build's reads not made yet: ub_reads_flush)
+OWN_OBJECT(ub_reads_pending, std::vector<SubmittedRead>)   // (the build's reads not made yet: ub_reads_flush)
 void ub_reads_flush() {
     std::vector<SubmittedRead>& p = ub_reads_pending();
     if (p.empty()) return;
@@ -5093,14 +5234,6 @@ void ub_snap_check(UbSnap* memo, bool hit, uint64_t addr, uint8_t* dst, uint64_t
         memo->bytes.assign(now.begin(), now.end());
     }
 }
-thread_local int ubo_ssbo_fast_mode = 1;
-thread_local int draw_overhead_lean_mode = 1;
-thread_local uint32_t tl_gp_log_div = 0;
-thread_local draw_overhead_lean::CheckStats draw_lean_stats{};
-thread_local ReadSpanTable tl_read_span_table{};
-thread_local bool span_heat_plain = true;   // (RX_VK_SPAN_HEAT_PLAIN, read per recording: add_read_span_heat)
-thread_local uint64_t ubo_ssbo_fast_checks = 0, ubo_ssbo_fast_hits = 0, ubo_ssbo_fast_misses = 0,
-                      ubo_ssbo_fast_ub_bypasses = 0, ubo_ssbo_fast_mismatches = 0;
 
 int parse_draw_overhead_lean_env() {
     return draw_overhead_lean::parse_mode(getenv("RX_VK_DRAW_OVERHEAD_LEAN"));
@@ -5195,7 +5328,6 @@ inline void ubo_ssbo_fast_log_summary_if_due() {
     return actual;
 }
 
-thread_local uint64_t ub_prog_key = 0;   // (the program whose descriptors build_descriptors is making: draw and dispatch set it)
 void ubo_ssbo_fast_begin_recording() {
     static const int env = parse_ubo_ssbo_fast_env();
     // (HOS_AB=RX_VK_UBO_SSBO_FAST=<v>: each recording runs one way whole)
@@ -5518,17 +5650,17 @@ struct DescWriter {
         unbindable_image = false;
     }
 };
-TLS_OBJECT(dw, DescWriter)
-TLS_OBJECT(draw_sampled, std::vector<const Texture*>)   // (the textures the descriptors being built sample or store)
-TLS_OBJECT(gfx_sampled, std::vector<const Texture*>)    // (the last draw's: kept while its descriptors are reused)
-TLS_OBJECT(gfx_depth_sampled, std::vector<Texture*>)    // (the last graphics draw's sampled depth/stencil textures)
+OWN_OBJECT(dw, DescWriter)
+OWN_OBJECT(draw_sampled, std::vector<const Texture*>)   // (the textures the descriptors being built sample or store)
+OWN_OBJECT(gfx_sampled, std::vector<const Texture*>)    // (the last draw's: kept while its descriptors are reused)
+OWN_OBJECT(gfx_depth_sampled, std::vector<Texture*>)    // (the last graphics draw's sampled depth/stencil textures)
 
 /// Fills dw with the program's descriptors for the bound state (bindings in Eden's order). Storage the program
 /// writes is noted: textures it stores into are GPU-written, buffers it stores into are stamped (vk_memory.cpp).
 struct DumpWritten { Texture* tex; uint32_t level; };
-TLS_OBJECT(dump_written, std::vector<DumpWritten>)
+OWN_OBJECT(dump_written, std::vector<DumpWritten>)
 // (RX_VK_DUMP_SAMPLED=prog[,prog...]: in a dump, the textures those programs sample too, each once, 96 at most)
-TLS_OBJECT(dump_sampled, std::vector<Texture*>)
+OWN_OBJECT(dump_sampled, std::vector<Texture*>)
 bool dump_sampled_wanted(uint64_t key) {
     static const std::vector<uint64_t> want = [] {
         std::vector<uint64_t> v;
@@ -5544,7 +5676,7 @@ bool dump_sampled_wanted(uint64_t key) {
     }();
     return std::find(want.begin(), want.end(), key) != want.end();
 }   // (RX_VK_DUMP: the storage images the descriptors let the program write)
-TLS_OBJECT(dump_inputs, std::string)               // (and what it samples)
+OWN_OBJECT(dump_inputs, std::string)               // (and what it samples)
 int64_t st_dummy_textures;               // (textures sampled as the dummy: no image for the handle)
 
 void dump_input(char kind, uint32_t index, uint32_t handle, const Texture* tex) {
@@ -5644,11 +5776,7 @@ bool sampler_cache_on() {
 // (Descriptor reuse) What the descriptors being built read of the registrations: the version of every slot whose handle they
 // resolved. The next draw of the same bindings keeps them while none of those versions moved. A handle read as 0 is noted: of a
 // slot that is not registered, only a registration (the global generation) can tell us that it is one now.
-TLS_OBJECT(desc_fp, std::vector<uint64_t>)   // ((version << 20 | slot), a handle read)
-thread_local bool desc_fp_dummy = false;      // (some handle read 0)
-thread_local bool desc_fp_on = false;         // (the build being made records its handles: Descriptor reuse on when it began)
-thread_local uint64_t desc_samp_seen = 0;     // (the samplers' generation when the build began)
-thread_local uint64_t desc_destroy_seen = 0;  // (the eviction generation: destroy_later retires a view without touching any slot or sampler generation)
+OWN_OBJECT(desc_fp, std::vector<uint64_t>)   // ((version << 20 | slot), a handle read)
 void desc_fp_note(uint32_t handle) {
     if (!desc_fp_on) return;
     const uint32_t slot = handle & 0xFFFFF;
@@ -5725,11 +5853,7 @@ void dump_ssbos(VkCommandBuffer cmd, const Program& p, const char* when) {
     }
 }
 
-TLS_OBJECT(tex_desc_memo_tls, tex_desc_memo::State)
-thread_local int tex_desc_memo_mode = 1;
-thread_local bool desc_span_fast_mode = true;
-thread_local bool tex_desc_exact_stale = true;
-thread_local uint64_t tex_desc_checks = 0, tex_desc_hits = 0, tex_desc_misses = 0, tex_desc_mismatches = 0;
+OWN_OBJECT(tex_desc_memo_tls, tex_desc_memo::State)
 
 void desc_span_fast_begin_recording() {
     static const int env = env_on_or("RX_VK_DESC_SPAN_FAST", 1) ? 1 : 0;
@@ -5828,8 +5952,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
     DescWriter& out = dw();
     out.reset();
     out.prog = &p;
-    static thread_local uint64_t build_seq = 0;
-    out.build_id = ++build_seq;
+    out.build_id = ++desc_build_seq;
     out.ubo_delta_safe = program_ubo_delta_safe(p);
     desc_fp().clear(), desc_fp_dummy = false;   // (Descriptor reuse: the samplers' generation is read before the first handle,
     if (draw_overhead_lean_mode != 0 && desc_fp().capacity() < 32) desc_fp().reserve(32);
@@ -5925,7 +6048,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                     uint64_t addr = 0, size = 0;
                     if (tex_desc_memo::c0_ssbo_can_read(ns, d.cbuf_index, off)) {
                         tex_desc_memo::c0_ssbo_read(s, ns, off, &addr, &size);
-                    } else {
+                    } else if (!cs_ssbo_entry(s, st, d.cbuf_index, off, addr, size)) {
                         addr = stage_cbuf_word(s, st, d.cbuf_index, off) |
                                (uint64_t)stage_cbuf_word(s, st, d.cbuf_index, off + 4) << 32;
                         size = stage_cbuf_word(s, st, d.cbuf_index, off + 8);
@@ -5971,12 +6094,16 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 // its program reads them (c1 from the program, c3+ from the bound uniform buffer with the stream's inline updates):
                 // a storage buffer named there read 0 from the driver banks and was bound to nothing
                 const bool reuse_cached_ssbo = ubo_ssbo_fast_mode == 1 && have_cached_addr_size;
+                uint64_t entry_addr = 0, entry_size = 0;
+                const bool entry = !reuse_cached_ssbo && cs_ssbo_entry(s, st, d.cbuf_index, off, entry_addr, entry_size);
                 const uint64_t addr = reuse_cached_ssbo
                                           ? cached_addr
+                                          : entry ? entry_addr
                                           : (stage_cbuf_word(s, st, d.cbuf_index, off) |
                                              (uint64_t)stage_cbuf_word(s, st, d.cbuf_index, off + 4) << 32);
                 uint64_t size = reuse_cached_ssbo
                                     ? cached_size
+                                    : entry ? entry_size
                                     : stage_cbuf_word(s, st, d.cbuf_index, off + 8);
                 if (ubo_ssbo_fast_mode == 2 && have_cached_addr_size) {
                     ubo_ssbo_fast_checks++;
@@ -6316,9 +6443,14 @@ void build_descriptors(const NvnState& s, const Program& p) {
             // clustered lights: a light index from the pixel's list), and element k is table entry k's texture (that light's
             // shadow map). The handles of all elements at once: the constant words and storage addresses the program reads
             // are read once
-            static thread_local std::vector<uint32_t> table;
+            // (of the thread, kept; asked for by a table alone: its guard's look at every texture was 11,000 calls a frame on the PS5)
+            std::vector<uint32_t>* table_at = nullptr;
             const bool is_table = d.handle_program != ~0U && d.count > 1;
-            if (is_table) table.resize(d.count), stage_handles(s, st, d.handle_program, d.count, table.data(), p.key);
+            if (is_table) {
+                static thread_local std::vector<uint32_t> of_thread;
+                table_at = &of_thread;
+                table_at->resize(d.count), stage_handles(s, st, d.handle_program, d.count, table_at->data(), p.key);
+            }
             if (tm_mode == 1 && !is_table) {
                 for (uint32_t k = 0; k < d.count; k++) {
                     const bool is_ptr =
@@ -6392,7 +6524,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 // the foliage was culled whenever Link swung his sword)
                 // (Handle tables now give those samples their own textures: this is for what the translation still cannot
                 // compute per draw)
-                const uint32_t handle = is_table ? table[k]
+                const uint32_t handle = is_table ? (*table_at)[k]
                                         : (st.vk_stage == VK_SHADER_STAGE_FRAGMENT_BIT && handle_is_storage_pointer(info, d, k))
                                             ? 0u : handle_of(s, st, d, k);
                 const bool check_ptr = st.vk_stage == VK_SHADER_STAGE_FRAGMENT_BIT &&
@@ -6615,13 +6747,22 @@ struct Pushed {
     std::vector<uint64_t> words;
     std::vector<uint32_t> at;
 };
-TLS_OBJECT(pushed, std::array<Pushed, 2>)   // [graphics, compute]
+OWN_OBJECT(pushed, std::array<Pushed, 2>)   // [graphics, compute]
 
 void pack_template_data(const DescWriter& wr, uint8_t* dst) {
     for (const VkWriteDescriptorSet& w : wr.writes) {
         if (!w.descriptorCount) continue;
         size_t bytes = 0;
         const void* src = nullptr;
+        // (one descriptor, nearly every write: a copy of a known size, which is no call of the library's memcpy)
+        if (w.descriptorCount == 1 && w.pBufferInfo) {
+            std::memcpy(dst, w.pBufferInfo, sizeof(VkDescriptorBufferInfo)), dst += sizeof(VkDescriptorBufferInfo);
+            continue;
+        }
+        if (w.descriptorCount == 1 && w.pImageInfo) {
+            std::memcpy(dst, w.pImageInfo, sizeof(VkDescriptorImageInfo)), dst += sizeof(VkDescriptorImageInfo);
+            continue;
+        }
         if (w.pBufferInfo) bytes = (size_t)w.descriptorCount * sizeof(VkDescriptorBufferInfo), src = w.pBufferInfo;
         else if (w.pImageInfo) bytes = (size_t)w.descriptorCount * sizeof(VkDescriptorImageInfo), src = w.pImageInfo;
         else if (w.pTexelBufferView) bytes = (size_t)w.descriptorCount * sizeof(VkBufferView), src = w.pTexelBufferView;
@@ -7006,8 +7147,6 @@ bool bind_descriptors(VkCommandBuffer cmd, VkPipelineBindPoint bp, const Program
 // (longshot) RX_VK_PUSH_WORDS_BULK (1, the default): a full push's words are sized once and filled (draw_key.h words_store_all),
 // where words_append grew them one push_back at a time (~19k a frame at Market center, each out of line). =0: words_append;
 // =check: both, compared; the first 20 differences logged, and the counts every 100,000 checks (HOS_AB may flip between recordings)
-thread_local int push_words_bulk_mode = 1;
-thread_local uint64_t push_words_checks = 0, push_words_mismatches = 0;
 void push_words_bulk_begin_recording() {
     static const int env = draw_overhead_lean::parse_mode(getenv("RX_VK_PUSH_WORDS_BULK"));
     // (HOS_AB=RX_VK_PUSH_WORDS_BULK=<v>: each recording runs one way whole)
@@ -7458,13 +7597,12 @@ struct Pass {
     uint16_t written = 0;                  // (its targets written so far: colour i bit i, depth bit 8)
     uint64_t rt_serial = ~0ull;
 };
-TLS_OBJECT(pass, Pass)
+OWN_OBJECT(pass, Pass)
 /// (vk_replay.cpp maybe_split) whether this thread's command buffer is inside a render pass: a part that ends with none open
 /// ends no pass of the game's early (nothing written out and read back in)
 }   // namespace
 bool draw_pass_open() { return pass().open; }
 namespace {
-thread_local bool work_since_barrier = false;   // (GPU work recorded since the last full barrier: a dispatch orders after it)
 // what the command buffer has bound (draws skip what is already there): CmdBound, below, with the types it is made of
 /// The descriptors the graphics bind point has: what they were built from
 struct DescBound {
@@ -7500,11 +7638,12 @@ struct IndexBind {
 };
 int64_t st_desc_reused;
 
-thread_local uint64_t targets_serial = ~0ull;   // (the state's render targets resolved once per NOP_SET_RT)
-thread_local Targets cached_targets;
+thread_local Targets cached_targets;   // (targets_serial's: the state's render targets resolved once per NOP_SET_RT)
 
-Targets targets(NvnState& s) {
-    if (targets_serial == s.rt_serial) return cached_targets;
+/// (the thread's own, until the next call: a draw takes one copy of its 380 bytes, not three)
+const Targets& targets_now(NvnState& s) {
+    Targets& kept = cached_targets;
+    if (targets_serial == s.rt_serial) return kept;
     Targets at;
     at.n = std::clamp(s.rt.n, 0, 8);
     for (int i = 0; i < at.n; i++) {
@@ -7557,18 +7696,17 @@ Targets targets(NvnState& s) {
     }
     targets_serial = s.rt_serial;
     at.rt_serial = s.rt_serial;
-    cached_targets = at;
-    return at;
+    return kept = at;
 }
+Targets targets(NvnState& s) { return targets_now(s); }
 
 /// A draw with no target at all (a fragment shader that only writes storage): the pass is the viewport's area
-Targets bare_targets(const NvnState& s, Targets at) {
-    if (at.n || at.depth || at.width) return at;
+void bare_targets(const NvnState& s, Targets& at) {
+    if (at.n || at.depth || at.width) return;
     at.width = (uint32_t)std::max(1.0f, s.viewport[0][0] + s.viewport[0][2]);
     at.height = (uint32_t)std::max(1.0f, s.viewport[0][1] + s.viewport[0][3]);
     at.width = std::min(at.width, 16384u), at.height = std::min(at.height, 16384u);
     at.rt_serial = ~0ull;
-    return at;
 }
 
 /// Whether the targets of a draw kept a picture from an earlier frame (a draw left out of them shows for one frame)
@@ -7761,7 +7899,7 @@ struct CmdBound {
         ib.on = false;
     }
 };
-TLS_OBJECT(bound, CmdBound)
+OWN_OBJECT(bound, CmdBound)
 thread_local uint64_t fallback_payload_address = 0, fallback_records_address = 0;   // (the draw's fallback buffers)
 // (fallback_overlap.h: the shift the draw's stages divide their records a line by, pushed at MESH_FALLBACK_FIT_SHIFT_PUSH_OFFSET;
 // 0 but for a slice of a batch)
@@ -8681,7 +8819,6 @@ void mesh_conv_begin_recording();   // (below, with the indirect mesh draws' con
 void tex_desc_memo_begin_recording();
 void ubo_ssbo_fast_begin_recording();
 void span_heat_plain_begin_recording();
-thread_local bool g_cmd_fast = true;
 void cmd_fast_begin_recording() {
     static const int env = env_on_or("RX_VK_CMD_FAST", 1) ? 1 : 0;
     // (HOS_AB=RX_VK_CMD_FAST=<v>: each recording runs one way whole)
@@ -10310,10 +10447,8 @@ std::atomic<uint64_t> mesh_ring_pos{0};   // (the same, for still_holds without 
 // (filled with 1s once, before any recording used it: RX_VK_MESH_CONV=1 and 2. Set after mesh_ring, under mesh_ring_mu: a thread
 // that sees it set sees the ring)
 std::atomic<bool> mesh_ring_filled{false};
-thread_local VkBuffer mesh_conv_buf = VK_NULL_HANDLE;   // (the converted records for the draw in progress)
-thread_local uint64_t mesh_conv_off = 0;
-thread_local int mesh_mode = 0;   // (this recording's RX_VK_MESH_CONV: mesh_conv_begin_recording)
-thread_local mesh_conv::Batch mesh_batch;   // (RX_VK_MESH_CONV=2: the draws converted at the last barrier of the game's)
+OWN_OBJECT(mesh_batch_of, mesh_conv::Batch)   // (RX_VK_MESH_CONV=2: the draws converted at the last barrier of the game's)
+#define mesh_batch (mesh_batch_of())
 // (the counts behind the log's "indirect mesh draws' arguments" line: mesh_conv_stats)
 enum { kMcOne, kMcBatched, kMcBatches, kMcBatchItems, kMcDropped, kMcStale, kMcFallback, kMcCount };
 std::atomic<int64_t> st_mc[kMcCount];
@@ -10454,7 +10589,6 @@ void mesh_batch_drop() {
 }
 bool fallback_overlap_able();
 void fallback_pack_begin_recording();   // (below, with the batch's indirect draws: fallback_pack.h)
-thread_local bool fallback_pack_on = false;   // (RX_VK_FB_PACK, for the recording)
 int fallback_overlap_asked();
 void fallback_slot_reap();
 // (the draws this recording's batches take, a power of two from 2 to 16, or 0: mesh_conv_begin_recording)
@@ -10608,8 +10742,6 @@ struct FallbackBuffers {
 };
 // (grown pairs stay: a command buffer recorded before the growth may still read them)
 TLS_OBJECT(fallback_buffers, std::vector<FallbackBuffers>)
-thread_local VkBuffer fallback_draw_records = VK_NULL_HANDLE;   // (the last fallback_record's: its header is the draw's command)
-thread_local VkDeviceSize fallback_draw_offset = 0;   // (where in it: a slice's, fallback_overlap.h; 0 otherwise)
 // (RX_VK_FALLBACK_OVERLAP) Slot payloads let go of, outgrown or their thread ended: each destroyed once the timeline has
 // passed the value the last recording that used it completes at (vk_retirement_value, as sim_turf_retire's). One list for
 // every thread, as a thread that ends cannot wait for its own; never destroyed itself, as a thread may end after the statics
@@ -10801,7 +10933,6 @@ bool fallback_slot_buffers_of(const Program& p, FallbackBuffers*& out, uint32_t 
 
 /// (fallback_pipelines_from_caches, on its thread) the pipelines asked of the caches alone: one that none has is not compiled,
 /// nothing is kept and nothing noted as failed
-thread_local bool fallback_ask_only = false;
 bool fallback_compute_pipelines(Program& p) {
     static std::mutex mu;
     // (the programs whose compute pipeline the driver refused or faulted on, by key and variant: not tried again. Each try
@@ -10965,7 +11096,6 @@ bool fallback_waits() {
     }();
     return on;
 }
-thread_local bool fallback_no_wait = false;   // (draw(), for such a draw)
 bool fallback_pipelines_ready(Program& p) {
     if (p.compute_state.load(std::memory_order_acquire) == 2) return !p.fallback_compute.empty();
     int none = 0;
@@ -11156,11 +11286,9 @@ struct FallbackPending {
     uint64_t payload_address = 0, records_address = 0, indirect_input = 0;
     uint32_t fit_shift = 0;
 };
-TLS_OBJECT(fallback_batch, std::vector<FallbackPending>)
-TLS_OBJECT(fallback_computes, std::vector<FallbackCompute>)   // (the batch's computes, by its index)
-TLS_OBJECT(fallback_kept, FallbackCompute)   // (fallback_keep's, for the batch to take)
-thread_local VkBuffer fallback_batch_records = VK_NULL_HANDLE;   // (set while a batched draw is drawn at the batch's end)
-thread_local bool fallback_no_batch = false;   // (a draw made again alone, its compute not kept: fallback_record refused it)
+OWN_OBJECT(fallback_batch, std::vector<FallbackPending>)
+OWN_OBJECT(fallback_computes, std::vector<FallbackCompute>)   // (the batch's computes, by its index)
+OWN_OBJECT(fallback_kept, FallbackCompute)   // (fallback_keep's, for the batch to take)
 std::atomic<int64_t> st_fb_batched{0}, st_fb_batches{0}, st_fb_alone{0};
 
 // ---- (ps5, fallback_pack.h) RX_VK_FB_PACK: the game's indirect draws in the batches, each draw's slice by its need ----
@@ -12066,7 +12194,6 @@ void history_blend(VkCommandBuffer cmd, Texture* tex, uint32_t level, uint32_t l
 /// compute fallback variant (vk_internal.h mesh_fallback_forced: the program pick takes it), its task and mesh stages run into
 /// the fallback's records and nothing drawn
 thread_local bool mesh_fallback_forced = false;
-thread_local bool rt_capture_only = false;
 /// The capture pass's program is not ready, failed, or has no fallback variant: the scene part drops this capture
 static bool rt_capture_unready(const Program& p) {
     return rt_capture_only && (!p.ready.load(std::memory_order_acquire) || p.failed || !p.fallback);
@@ -12199,6 +12326,20 @@ static bool fallback_list_held(uint64_t list) {
 static bool scene_takers_no_engine() {
     return world_layer_any() || world_depth_wanted() || fx_depth_wanted() || sharpen_depth_wanted();
 }
+// (ps5, merged with v2.2.0) the console keeps the rule it played with: a translation not ready, for a draw whose targets hold
+// an earlier frame's picture, leaves the draw out of the frame (RX_VK_PIPE_SKIP=2's). Upstream's default since #1573 waits it
+// out, which brings back first-visit pauses where a translation is slow, as the console's are. RX_VK_PIPE_SKIP set to
+// anything: upstream's rule for that value (1: its default, 0: always wait, 2: this)
+// (not in draw() itself: a function with a branch of the console's alone in it has another shape there, and a play profile
+// recorded on a PC says nothing of it: assets/profiles/README.md)
+static bool translation_skip_wanted() {
+    const char* e = getenv("RX_VK_PIPE_SKIP");
+#ifdef __PROSPERO__
+    if (!e) return true;
+#endif
+    return e && atoi(e) == 2;
+}
+
 void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
 #ifdef TRACY_ENABLE
     HT_SCOPE_DRAW("draw");
@@ -12244,7 +12385,8 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         static int logged;
         if (logged++ < 5) logf("vk: a draw with patches");
     }
-    Targets at = bare_targets(s, targets(s));
+    Targets at = targets_now(s);
+    bare_targets(s, at);
     if (!at.width || !at.height) SKIP_HERE();
     if (cubemap_face_skipped(at)) {   // (CM1)
         cube_draws_left.fetch_add(1, std::memory_order_relaxed);
@@ -12439,15 +12581,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     // Waiting on unknown translations preserves writes but can restore first-visit pauses (previously 0.2-3 s).
     // RX_VK_PIPE_SKIP=2 restores the old translation skip for persistent targets; after translation, memory-writing pipelines wait.
     static const bool always_wait = getenv("RX_VK_PIPE_SKIP") && atoi(getenv("RX_VK_PIPE_SKIP")) == 0;
-    // (ps5, merged with v2.2.0) the console keeps the rule it played with: a translation not ready, for a draw whose targets hold
-    // an earlier frame's picture, leaves the draw out of the frame (RX_VK_PIPE_SKIP=2's). Upstream's default since #1573 waits it
-    // out, which brings back first-visit pauses where a translation is slow, as the console's are. RX_VK_PIPE_SKIP set to
-    // anything: upstream's rule for that value (1: its default, 0: always wait, 2: this)
-#ifdef __PROSPERO__
-    static const bool legacy_translation_skip = !getenv("RX_VK_PIPE_SKIP") || atoi(getenv("RX_VK_PIPE_SKIP")) == 2;
-#else
-    static const bool legacy_translation_skip = getenv("RX_VK_PIPE_SKIP") && atoi(getenv("RX_VK_PIPE_SKIP")) == 2;
-#endif
+    static const bool legacy_translation_skip = translation_skip_wanted();
     // (ps5, merged with longshot dbad7d12) RX_VK_PIPE_WAIT_MS is upstream's now (quick_pipe.h, below: a draw that may be left
     // out waits that long a frame for its pipeline, then is left out). This branch's own (lot 19: every wait of a frame, programs
     // and pipelines, bounded in all) is gone with it; the console's settings never set either

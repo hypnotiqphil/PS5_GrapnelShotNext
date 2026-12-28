@@ -63,6 +63,7 @@ void ub_read(uint64_t addr,void* out,size_t n) { ++recorded_reads; std::memcpy(o
 struct Host { void gpu_read(uint64_t addr,void* out,size_t n) { ++live_reads; std::memcpy(out,live_bytes+addr-4096,n); } } host_object;
 Host* host=&host_object;
 uint32_t stage_handle(const NvnState&,const Stage&,uint32_t program,uint32_t element=0) { ++vm_reads; return 0xABC000U+program+(element<<12); }
+uint32_t handle_by_program(const NvnState& s,const Stage& st,uint32_t program,uint32_t element) { return stage_handle(s,st,program,element); }   // (the draw path's own: tests/test_handle_run.py)
 '''
     checks = r'''
 int main() {

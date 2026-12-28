@@ -71,6 +71,8 @@
 #include "vk_present_trace.h"
 
 #include "vk_internal.h"
+#include "copy_small.h"
+#include "thread_own.h"
 #include "ubo_ssbo_fast.h"
 #ifndef LONGSHOT_ENV_H   // (env_on: the switches' one rule)
 #include "longshot_env.h"
@@ -1592,9 +1594,9 @@ void use_queue_state(uint64_t queue) {
     for (int k = 0; k < 8; k++) ug[k] = gen_base;
 }
 
-/// payload's copy of a payload shorter than its type, rare: a function of its own, so that the compiler can't merge it with the
-/// copy at the type's size into one call of memcpy with a chosen size (clang 23 does, at -O2)
-[[gnu::noinline, gnu::cold]] void payload_short(void* v, const uint8_t* a, uint32_t bytes) { std::memcpy(v, a, bytes); }
+/// payload's copy of a payload shorter than its type (a bind of a buffer or two, whose type has room for sixteen): a function of its own,
+/// so that the compiler can't merge it with the copy at the type's size into one call of memcpy with a chosen size (clang 23 does, at -O2)
+[[gnu::noinline]] void payload_short(void* v, const uint8_t* a, uint32_t bytes) { copy_small(v, a, bytes); }
 
 template <class T>
 T payload(const uint8_t* a, uint32_t bytes) {
@@ -1781,9 +1783,46 @@ struct UbUpdate {
 };
 std::deque<UbUpdate> ub_updates;   // in stream order, oldest first
 std::atomic<uint64_t> ub_list_epoch{1};   // (bumped when that deque gains or loses an update)
-thread_local uint64_t ub_gen = 0;   // (each recording thread's: its draws' overlays change with what it passed)
-
-thread_local size_t ub_limit = SIZE_MAX;   // (the uniform updates a thread's reads see: all of them; 0 on a background thread, ub_thread_off)
+struct UbGapCache {
+    uint64_t epoch = 0, lo = 0, hi = 0;
+    size_t first = 0, lim = 0;
+    bool on = false;
+};
+// (a draw reads the same uniform words as the draw before it. The gap is what says later updates missed the word:
+// it is kept while that gap covers it and its page is unstamped)
+struct UbWord {
+    uint64_t addr = 0, rec = 0;
+    uint64_t page = 0;   // (its page's generation when noted: memory_page_stamp)
+    uint32_t v = 0;
+    bool on = false;
+};
+// (a range an update does overlap: the stream copy stays while the gap's update list is unchanged and the copy is
+// still in the recording's stream. A range in the gap has no copy)
+struct UbCopy {
+    const uint8_t* base = nullptr;
+    uint64_t addr = 0, n = 0, at = 0, rec = 0, view = 0, epoch = 0;
+    size_t lim = 0, first = 0;
+    bool on = false;
+};
+/// A thread's part of it, in one object (thread_own.h): each uniform word a draw reads asked for seven of these
+struct UbOwn {
+    uint64_t ub_gen = 0;          // (each recording thread's: its draws' overlays change with what it passed)
+    size_t ub_limit = SIZE_MAX;   // (the uniform updates a thread's reads see: all of them; 0 on a background thread, ub_thread_off)
+    uint64_t ub_gap_epoch = 0;
+    size_t ub_gap_count = 0, ub_gap_next = 0;
+    UbGapCache ub_gap_cache[8];
+    UbWord ub_words[128];
+    UbCopy ub_copies[8];
+};
+THREAD_OWN(UbOwn, ub_own)
+#define ub_gen (ub_own().ub_gen)
+#define ub_limit (ub_own().ub_limit)
+#define ub_gap_epoch (ub_own().ub_gap_epoch)
+#define ub_gap_count (ub_own().ub_gap_count)
+#define ub_gap_next (ub_own().ub_gap_next)
+#define ub_gap_cache (ub_own().ub_gap_cache)
+#define ub_words (ub_own().ub_words)
+#define ub_copies (ub_own().ub_copies)
 size_t ub_first_of_recording = 0;  // (the current recording's first entry)
 uint64_t rec_value_now = 0;
 
@@ -1842,18 +1881,10 @@ bool ub_gap(std::deque<UbUpdate>::const_iterator first, std::deque<UbUpdate>::co
     *hi = right;
     return true;
 }
-struct UbGapCache {
-    uint64_t epoch = 0, lo = 0, hi = 0;
-    size_t first = 0, lim = 0;
-    bool on = false;
-};
 bool ub_gap8_on() {
     static const bool on = env_on_or("RX_VK_UB_GAP8", 1);
     return on;
 }
-thread_local UbGapCache ub_gap_cache[8];
-thread_local uint64_t ub_gap_epoch = 0;
-thread_local size_t ub_gap_count = 0, ub_gap_next = 0;
 bool ub_gap_holds(uint64_t addr, uint64_t n, size_t first, size_t lim) {
     if (!n || addr + n < addr) return false;
     const uint64_t epoch = ub_list_epoch.load(std::memory_order_relaxed);
@@ -1906,15 +1937,6 @@ bool ub_try_gap(size_t first, size_t lim, uint64_t addr, uint64_t n) {
     ub_gap_cache[slot] = {epoch, lo, hi, first, lim, true};
     return true;
 }
-// (a draw reads the same uniform words as the draw before it. The gap is what says later updates missed the word:
-// it is kept while that gap covers it and its page is unstamped)
-struct UbWord {
-    uint64_t addr = 0, rec = 0;
-    uint64_t page = 0;   // (its page's generation when noted: memory_page_stamp)
-    uint32_t v = 0;
-    bool on = false;
-};
-thread_local UbWord ub_words[128];
 uint32_t ub_word_index(uint64_t addr) {
     // Words 512 bytes or a page apart share the low seven word bits. Add higher bits to separate those strides
     // while keeping runs of up to 64 words collision-free. Hits still compare the full address in ub_word_hit.
@@ -1928,15 +1950,6 @@ bool ub_word_hit(uint64_t addr, size_t lim, uint32_t* out) {
     *out = w.v;
     return true;
 }
-// (a range an update does overlap: the stream copy stays while the gap's update list is unchanged and the copy is
-// still in the recording's stream. A range in the gap has no copy)
-struct UbCopy {
-    const uint8_t* base = nullptr;
-    uint64_t addr = 0, n = 0, at = 0, rec = 0, view = 0, epoch = 0;
-    size_t lim = 0, first = 0;
-    bool on = false;
-};
-thread_local UbCopy ub_copies[8];
 bool ub_copy_hit(uint64_t addr, uint64_t n, const uint8_t* base, size_t first, size_t lim, uint64_t* at) {
     UbCopy& c = ub_copies[((addr >> 4) ^ n) & 7];
     if (!c.on || c.base != base || c.addr != addr || c.n != n || c.first != first || c.lim != lim ||
@@ -2280,12 +2293,17 @@ void blink_answer(uint64_t addr, bool early) {
     if (!was) (early ? r.early_zero : r.replayed_zero).fetch_add(1, std::memory_order_relaxed);
 }
 
-/// The handles already stored, so a rebind of the same ones does not rebuild descriptors
-bool handles_unchanged(const uint64_t* have, const uint64_t* next, int n) {
-    if (n < 0) return false;
-    for (int i = 0; i < n; i++)
-        if (have[i] != next[i]) return false;
-    return true;
+/// The n handles of a bind, as the recording has them (held of them, 0 past those), put in the place of those before. Whether any is another
+/// one: a rebind of the same ones does not rebuild descriptors
+bool handles_put(uint64_t* have, const uint8_t* next, int n, int held) {
+    uint64_t other = 0;
+    for (int i = 0; i < n; i++) {
+        uint64_t v = 0;
+        if (i < held) [[likely]] std::memcpy(&v, next + 8 * i, 8);
+        other |= have[i] ^ v;
+        have[i] = v;
+    }
+    return other != 0;
 }
 /// A uniform or storage binding already stored
 bool buf_unchanged(int32_t stage, int32_t index, uint64_t addr, uint64_t size, int32_t nstage, int32_t nindex,
@@ -2360,6 +2378,19 @@ bool fallback_batch_goes_on(uint32_t op, const uint8_t* a, uint32_t avail) {
     return !d.count_addr && fallback_batch_room(d.indirect);
 }
 
+/// (ps5, 2026-11-10, the 13th run: the console itself went down soon after the intro, and the log's last 17 s with it: the first mesh
+/// draws, and the presents after them (host/rx_backend.c), leave synced lines in the stage trail. A function of its own: a branch
+/// of the console's alone within replay() gave that one another shape there than the play profile knows: assets/profiles/README.md)
+void mesh_draw_trail([[maybe_unused]] const nvn_p_draw_mesh& d, [[maybe_unused]] bool drawn) {
+#ifdef __PROSPERO__
+    const unsigned long k = __atomic_add_fetch(&rx_ps5_mesh_draws, 1, __ATOMIC_RELAXED);
+    if (k <= 4)
+        hos_ps5_trail("gpu: mesh draw %lu recorded: kind %d, %d %d %d, indirect %#llx count %#llx max %d stride %d%s", k, d.kind,
+                      d.x, d.y, d.z, (unsigned long long)d.indirect, (unsigned long long)d.count_addr, d.max, d.stride,
+                      drawn ? "" : " (not drawn)");
+#endif
+}
+
 /// A draw or a dispatch: what a part is a count of (maybe_split)
 bool op_is_work(uint32_t op) {
     return op == NOP_DRAW || op == NOP_DRAW_IDX || op == NOP_DRAW_INDIRECT || op == NOP_DRAW_MESH || op == NOP_DISPATCH ||
@@ -2373,19 +2404,22 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
     static const bool rb_writers = rb_writers_on(), early = readback_early_on(), note_ops = rb_writers || early;
     // (RX_VK_FALLBACK_OVERLAP: a GPU that never batches the fallback's draws, mesh shaders' or a mixed one's, asks nothing an op)
     static const bool batches = fallback_batch_able();
+    // (Grapnel Shot Next: whether the batch may hold draws. Only a mesh draw adds to it, so it is asked for after those alone and not at
+    // each op, ~43,000 a frame in Castle Town, each a call on the PS5. True while another way has drawn them already: a flush of none)
+    bool batched = batches && fallback_batch_pending();
     for (;;) {
         if (p == end) {
-            if (batches && fallback_batch_pending()) fallback_batch_flush(cmd);   // (never past the stream's end)
+            if (batched) fallback_batch_flush(cmd);   // (never past the stream's end)
             return;
         }
         nvn_op_hdr h;
         std::memcpy(&h, p, sizeof h);
         if (ra.taken && suspend_ok && ra_pause_due(h.op)) {   // (recorded ahead of its signal: a job is there. On from here after it)
-            if (batches && fallback_batch_pending()) fallback_batch_flush(cmd);
+            if (batched) fallback_batch_flush(cmd);
             ra.paused = true, suspend_at = p;
             return;
         }
-        if (batches && fallback_batch_pending() && !fallback_batch_goes_on(h.op, p + 8, h.size - 8)) fallback_batch_flush(cmd);
+        if (batched && !fallback_batch_goes_on(h.op, p + 8, h.size - 8)) fallback_batch_flush(cmd), batched = false;
         if (note_ops) memory_writer_note(h.op, 0);
         bool split_after = false;   // (RX_VK_READBACK_EARLY: an update of uniforms the CPU reads back: its part ends after it)
         const uint8_t* a = p + 8;
@@ -2715,21 +2749,21 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
             break;
         }
         case NOP_BIND_TEX: case NOP_BIND_SAMP: case NOP_BIND_IMG: {
-            nvn_p_bind_handles b;
-            std::memset(&b, 0, sizeof b);
-            std::memcpy(&b, a, std::min<size_t>(sizeof b, h.size - 8));
             // (deferred: the handles as of the submit, as the ranges above)
+            // (Grapnel Shot Next: the handles are read where the recording has them. The commonest command, with a handle or two: a copy
+            // of it cleared 280 bytes and called memcpy)
+            struct Head { int32_t stage, first, n, pad; uint64_t src; };
+            static_assert(sizeof(Head) == offsetof(nvn_p_bind_handles, h) && offsetof(Head, n) == offsetof(nvn_p_bind_handles, n));
+            const Head b = payload<Head>(a, avail);
             if (b.stage >= kNvnStages) log_stage_bind(h.op, b.stage);
             if (b.stage < 0 || b.stage >= kNvnStages || b.first < 0) break;
             uint64_t* to = h.op == NOP_BIND_TEX ? s.tex[b.stage] : h.op == NOP_BIND_SAMP ? s.samp[b.stage] : s.img[b.stage];
             const int lim = h.op == NOP_BIND_IMG ? 32 : 128;
-            int n = 0;
-            while (n < b.n && b.first + n < lim) n++;
-            if (!handles_unchanged(to + b.first, b.h, n)) {   // (the same handles: the draw keeps its descriptors)
+            const int n = std::min({b.n, lim - b.first, 32}), held = avail > sizeof(Head) ? (int)((avail - sizeof(Head)) / 8) : 0;
+            if (handles_put(to + b.first, a + sizeof(Head), n, held)) {   // (the same handles: the draw keeps its descriptors)
                 s.bind_gen++;
                 s.tex_gen[b.stage] = s.bind_gen;
             }
-            for (int k = 0; k < n; k++) to[b.first + k] = b.h[k];
             break;
         }
         case NOP_STENCIL: {
@@ -2868,16 +2902,7 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
         }
         case NOP_DRAW_MESH: {
             const auto d = payload<nvn_p_draw_mesh>(a, avail);
-#ifdef __PROSPERO__
-            {   // (ps5, 2026-11-10, the 13th run: the console itself went down soon after the intro, and the log's last 17 s
-                // with it: the first mesh draws, and the presents after them (host/rx_backend.c), leave synced lines in the stage trail)
-                const unsigned long k = __atomic_add_fetch(&rx_ps5_mesh_draws, 1, __ATOMIC_RELAXED);
-                if (k <= 4)
-                    hos_ps5_trail("gpu: mesh draw %lu recorded: kind %d, %d %d %d, indirect %#llx count %#llx max %d stride %d%s", k, d.kind,
-                                  d.x, d.y, d.z, (unsigned long long)d.indirect, (unsigned long long)d.count_addr, d.max, d.stride,
-                                  s.render_enabled && !s.raster_discard ? "" : " (not drawn)");
-            }
-#endif
+            mesh_draw_trail(d, s.render_enabled && !s.raster_discard);
             static int logged_mesh;   // (counted only while it logs, as mesh_program_locked's)
             if (logged_mesh < 8 && ++logged_mesh)
                 logf("vk: mesh draw kind %d: %d %d %d, indirect %#llx count %#llx max %d stride %d", d.kind, d.x, d.y,
@@ -2893,6 +2918,7 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const TurfActor
                 da.indirect = d.indirect, da.count_addr = d.count_addr, da.max = d.max, da.stride = d.stride;
                 da.op = p;   // (RX_VK_MESH_CONV=2: mesh_conv_at_barrier's scan named it by this)
                 draw(cmd, s, da);
+                batched = batches && fallback_batch_pending();
             }
             if (blink_on())
                 blink_draw(s, s.render_enabled && !s.raster_discard, true, 0, d.y, d.x, (uint64_t)std::max(d.y, 0), d.indirect,
@@ -10250,7 +10276,13 @@ void rt_home_frame() {
 #else
 void rt_home_frame() {}   // (no guard here)
 #endif
+#ifdef __PROSPERO__
+extern "C" void hos_ps5_tls_render_thread(void);   // (host/posix/ps5_tls.c: from here on its own variables are found by its stack)
+#endif
 void replay_thread_main() {
+#ifdef __PROSPERO__
+    hos_ps5_tls_render_thread();
+#endif
     SetThreadDescription(GetCurrentThread(), L"mkw_vk replay");
 #ifdef TRACY_ENABLE
     HT_THREAD_NAME("mkw_vk replay");

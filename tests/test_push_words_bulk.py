@@ -51,8 +51,8 @@ MUST_FAIL = [
      "for (uint32_t k = 0; k < c; k++) *o++ = (uint64_t)x.pImageInfo[k].sampler, *o++ = (uint64_t)x.pImageInfo[k].imageView;",
      "std::memcpy(o, x.pImageInfo, (size_t)c * 16), o += (size_t)c * 2;"),
     ("buffer_first_only", "h",
-     "std::memcpy(o, x.pBufferInfo, (size_t)c * sizeof *x.pBufferInfo), o += (size_t)c * 3;",
-     "std::memcpy(o, x.pBufferInfo, c ? sizeof *x.pBufferInfo : 0), o += (size_t)c * 3;"),
+     "else std::memcpy(o, x.pBufferInfo, (size_t)c * sizeof *x.pBufferInfo);",
+     "else std::memcpy(o, x.pBufferInfo, c ? sizeof *x.pBufferInfo : 0);"),
     ("texel_views_half_copied", "h",
      "std::memcpy(o, x.pTexelBufferView, (size_t)c * sizeof *x.pTexelBufferView), o += c;",
      "std::memcpy(o, x.pTexelBufferView, (size_t)c * 4), o += c;"),
@@ -60,10 +60,10 @@ MUST_FAIL = [
      "at[i] = (uint32_t)(o - out.data());",
      "at[i] = (uint32_t)(o - out.data()) + 1;"),
     ("image_before_buffer", "h",
-     "        if (x.pBufferInfo) {\n            std::memcpy(o, x.pBufferInfo,",
+     "        if (x.pBufferInfo) {\n            if (c == 1) std::memcpy(o, x.pBufferInfo,",
      "        if (x.pImageInfo && !x.pBufferInfo) {\n"
      "            for (uint32_t k = 0; k < c; k++) *o++ = (uint64_t)x.pImageInfo[k].sampler, *o++ = (uint64_t)x.pImageInfo[k].imageView;\n"
-     "        } else if (x.pBufferInfo && !x.pImageInfo) {\n            std::memcpy(o, x.pBufferInfo,"),
+     "        } else if (x.pBufferInfo && !x.pImageInfo) {\n            if (c == 1) std::memcpy(o, x.pBufferInfo,"),
     ("texel_before_image", "h",
      "        } else if (x.pImageInfo) {\n",
      "        } else if (x.pTexelBufferView && x.pImageInfo) {\n"

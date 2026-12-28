@@ -722,7 +722,11 @@ struct Arrived {
     uint32_t vattr[16]{};
     FlatMap<uint64_t, uint8_t> seen;
 };
-thread_local Arrived arrived;
+thread_local Arrived* arrived_at = nullptr;   // (this thread's, once it has asked)
+Arrived& arrived_made() {
+    static thread_local Arrived own;
+    return *(arrived_at = &own);
+}
 uint64_t arrived_key(uint64_t serial, const uint32_t vattr[16], uint64_t types) {
     uint64_t h = serial * 0x9E3779B97F4A7C15ull;
     for (int i = 0; i < 16; i++) h = h * 1099511628211ull ^ (uint64_t)vattr[i];
@@ -731,7 +735,7 @@ uint64_t arrived_key(uint64_t serial, const uint32_t vattr[16], uint64_t types) 
 }   // namespace
 bool program_on_its_way(const nvn_prog& prog, const uint32_t vattr[16], const uint8_t color_types[8], bool (*may_leave_out)(const void*),
                         const void* draw) {
-    Arrived& a = arrived;   // (once: each use is a thread-local read, a call on the console)
+    Arrived& a = arrived_at ? *arrived_at : arrived_made();   // (once, and by a plain pointer: each use is a call on the console, one with a destructor two)
     uint64_t types = 0;
     std::memcpy(&types, color_types, 8);
     if (a.serial == prog.serial && a.types == types && !std::memcmp(a.vattr, vattr, sizeof a.vattr)) return false;
