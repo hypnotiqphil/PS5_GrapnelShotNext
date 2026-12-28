@@ -3463,6 +3463,10 @@ static void sched_report(int number, double period_s, int64_t process_d, int64_t
             still = 0;
         }
     }
+    {   /* (28/12/2026, posix/ps5_samples.c: HOOKSHOT_PS5_SAMPLES, off) */
+        void hos_ps5_samples_poll(void);
+        hos_ps5_samples_poll();
+    }
     {   /* (27/12/2026, posix/ps5_long_load.h) a loading that does not end, its pictures going on: the threads that make it are asked, one kind after the other */
         static struct long_load watch;
         int hos_posix_ask_where(const char *prefix);

@@ -858,6 +858,8 @@ void hos_ps5_tsc_clock_start(char *line, size_t size) {
     if (hos_tsc_clock_start(env_on("HOS_TSC_CLOCK"), &tsc_early, 100000000, &clk, line, size)) {
         hos_tsc_clk = clk;
         __atomic_store_n(&hos_tsc_qpc, 1, __ATOMIC_RELEASE);
+        const size_t n = strlen(line);   /* (ps5_steady_clock.c) */
+        if (hos_ps5_steady_tsc && n < size) snprintf(line + n, size - n, "; the renderer's steady_clock %s", hos_ps5_steady_tsc() ? "too" : "stays on the system's");
     }
 }
 

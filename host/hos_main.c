@@ -1502,7 +1502,7 @@ int main(int argc, char **argv) {
         ps5_stage("ps5: stage 4 data folder: %s (the game folder %s)", hos_ps5_data_status(), hos_ps5_data_root());
         {   /* (lot 62) HOS_TSC_CLOCK=1: QueryPerformanceCounter on the time stamp counter from here, before the game's threads
                and the renderer start (host/posix/tsc_clock.h); off, the system clock as before. Its line says which */
-            char clock_line[400];
+            char clock_line[500];
             hos_ps5_tsc_clock_start(clock_line, sizeof clock_line);
             hos_ps5_trail("ps5: %s", clock_line);
         }

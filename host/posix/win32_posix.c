@@ -315,18 +315,19 @@ static void registry_add(HThread *t) {
     pthread_mutex_unlock(&registry_mu);
 }
 #ifdef __PROSPERO__
-/* (the scheduling report's watchdog, host/hos_thread.c: SIGUSR2 to each live thread whose name starts with `prefix`; its
-   handler writes where the thread is to the stage trail) */
-int hos_posix_ask_where(const char *prefix) {
+/* a signal to each live thread whose name starts with `prefix`; how many it went to */
+int hos_posix_signal(const char *prefix, int sig) {
     int n = 0;
     pthread_mutex_lock(&registry_mu);
     for (int i = 0; i < registry_n; i++) {
         HThread *t = registry[i];
-        if (t && !t->done && !strncmp(t->name, prefix, strlen(prefix)) && !pthread_kill(t->th, SIGUSR2)) n++;
+        if (t && !t->done && !strncmp(t->name, prefix, strlen(prefix)) && !pthread_kill(t->th, sig)) n++;
     }
     pthread_mutex_unlock(&registry_mu);
     return n;
 }
+/* (the scheduling report's watchdog, host/hos_thread.c: SIGUSR2's handler writes where the thread is to the stage trail) */
+int hos_posix_ask_where(const char *prefix) { return hos_posix_signal(prefix, SIGUSR2); }
 #endif
 /* (2026-11-16, lot 40) The per-thread CPU report's (host/hos_thread_times.c, HOOKSHOT_PS5_THREAD_TIMES): the live threads with
    the CPU time each last published in its slot. The slots are read without their threads' help: each writes its own, with a
