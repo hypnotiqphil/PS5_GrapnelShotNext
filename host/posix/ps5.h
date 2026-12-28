@@ -193,6 +193,11 @@ int hos_heap_pieces_is(int64_t start);
 int hos_heap_mapper_enter(void);
 void hos_heap_mapper_leave(int slot);
 size_t hos_heap_pieces_min(void);
+/* (27/12/2026) a block the heap was refused, and whether one of that size is refused again without a question to the kernel (HOOKSHOT_PS5_HEAP_REST_MS);
+   how often that was said */
+void hos_heap_refused(size_t bytes, uint64_t now_ms, int64_t free_now);
+int hos_heap_rests(size_t bytes, uint64_t (*now_ms)(void), int64_t free_now);
+uint64_t hos_heap_rested(void);
 int32_t hos_heap_pieces_after_refusal(int32_t refused, int64_t search_start, int64_t search_end, size_t length, size_t alignment,
                                       int32_t type, int64_t *start_out);
 int32_t hos_heap_pieces_map(void **address, size_t length, int protection, int flags, int64_t start, size_t alignment);

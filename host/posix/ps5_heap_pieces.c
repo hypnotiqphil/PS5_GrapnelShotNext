@@ -16,6 +16,9 @@
    - HOOKSHOT_PS5_HEAP_PIECES_KB=<n>: pieces of n KiB and more (rounded up to 64 KiB; the last one may be smaller, the rest of
      the length); 0 or unset (the default): as before, the heap's allocation fails and the heap falls back on libc. Read at
      each refusal, never before: hookshot_env.txt is loaded in main.
+   - (27/12/2026) When no free piece of that size is left the rest is made of smaller ones, down to HOOKSHOT_PS5_HEAP_PIECES_LAST_KB
+     (64 KiB; 0: refused then, as before). After 23 minutes and 19 places (run of 259190e8, 1,412 s) 215 MiB were free in 1,337
+     pieces, 9 of them of 1 MiB and more: 10 of the 16 MiB, and the heap was refused for good.
    - The heap keeps the segment's start of direct memory and gives it back to the two calls it makes with it, the mapping and
      the release: host/posix/ps5_platform.c's wraps of sceKernelAllocateDirectMemory, sceKernelMapDirectMemory and
      sceKernelReleaseDirectMemory hand a start of this file's (HP_TAG: past the 16 GiB of direct memory, never a real one)
@@ -164,10 +167,41 @@ int hos_ps5_ask_state(void) {
     return state ? *state : -1;
 }
 
+/* ---- a heap that was refused a moment ago (27/12/2026) ----
+   With no block to be had, every allocation that finds its arena full asks for one first and is served by another arena after the
+   refusal; and a refusal is some hundred questions to the kernel, 3 ms. A shader's compile makes a hundred thousand allocations: the
+   render thread made one, and the picture stood still for good (run of 259190e8, 1,412 s: 31,000 refusals in 100 s). So for
+   HOOKSHOT_PS5_HEAP_REST_MS (250; 0: asked each time, as before) a block of that size and more has the same answer at once, unless as
+   much memory as it needs came free since. The heap's callers hold its locks: a few words here, no lock */
+static struct { uint64_t until_ms, bytes; int64_t free_then; uint64_t rested; } hp_rest;
+void hos_heap_refused(size_t bytes, uint64_t now_ms, int64_t free_now) {
+    const char *e = getenv("HOOKSHOT_PS5_HEAP_REST_MS");
+    const uint64_t rest = e && *e ? strtoull(e, NULL, 0) : 250;
+    __atomic_store_n(&hp_rest.bytes, bytes, __ATOMIC_RELAXED);
+    __atomic_store_n(&hp_rest.free_then, free_now, __ATOMIC_RELAXED);
+    __atomic_store_n(&hp_rest.until_ms, rest ? now_ms + rest : 0, __ATOMIC_RELEASE);
+}
+int hos_heap_rests(size_t bytes, uint64_t (*now_ms)(void), int64_t free_now) {
+    const uint64_t until = __atomic_load_n(&hp_rest.until_ms, __ATOMIC_ACQUIRE);
+    if (!until || bytes < __atomic_load_n(&hp_rest.bytes, __ATOMIC_RELAXED)) return 0;   /* (never refused: one word read) */
+    if (free_now - __atomic_load_n(&hp_rest.free_then, __ATOMIC_RELAXED) >= (int64_t)bytes || now_ms() >= until) return 0;
+    __atomic_add_fetch(&hp_rest.rested, 1, __ATOMIC_RELAXED);
+    return 1;
+}
+uint64_t hos_heap_rested(void) { return __atomic_load_n(&hp_rest.rested, __ATOMIC_RELAXED); }
+
 /* HOOKSHOT_PS5_HEAP_PIECES_KB in bytes, rounded up to 64 KiB; 0: off */
 size_t hos_heap_pieces_min(void) {
     const char *e = getenv("HOOKSHOT_PS5_HEAP_PIECES_KB");
     const unsigned long long kb = e && *e ? strtoull(e, NULL, 0) : 0;
+    if (!kb || kb > ((unsigned long long)1 << 30)) return 0;
+    return (((size_t)kb << 10) + HP_UNIT - 1) & ~(HP_UNIT - 1);
+}
+
+/* HOOKSHOT_PS5_HEAP_PIECES_LAST_KB in bytes, rounded up to 64 KiB (unset: 64); 0: off */
+static size_t hp_last_min(void) {
+    const char *e = getenv("HOOKSHOT_PS5_HEAP_PIECES_LAST_KB");
+    const unsigned long long kb = e && *e ? strtoull(e, NULL, 0) : 64;
     if (!kb || kb > ((unsigned long long)1 << 30)) return 0;
     return (((size_t)kb << 10) + HP_UNIT - 1) & ~(HP_UNIT - 1);
 }
@@ -203,12 +237,18 @@ int32_t hos_heap_pieces_after_refusal(int32_t refused, int64_t search_start, int
     const size_t align = alignment ? alignment : HP_UNIT;
     uint64_t cap = hos_ps5_piece_largest() & ~(uint64_t)(HP_UNIT - 1);
     const uint64_t largest_then = cap;
-    size_t left = length;
+    size_t left = length, at_least = least;
     unsigned n = 0, tries = 0;
     while (left && n < HP_PIECES && tries < 4 * HP_PIECES) {
         size_t size = left < cap ? left : (size_t)cap;
         size &= ~(HP_UNIT - 1);
-        if (size < (left < least ? left : least)) break;   /* (no free piece of the least size, or of what is left) */
+        if (size < (left < at_least ? left : at_least)) {   /* (no free piece of the least size, or of what is left) */
+            const size_t last = hp_last_min();
+            if (!last || last >= at_least) break;
+            at_least = last;   /* (the heap's block: what is still missing in small ones) */
+            cap = hos_ps5_piece_largest() & ~(uint64_t)(HP_UNIT - 1);
+            continue;
+        }
         int64_t at = -1;
         tries++;
         if (hos_ps5_piece_take(search_end, size, align, type, &at) == 0 && at >= 0) {

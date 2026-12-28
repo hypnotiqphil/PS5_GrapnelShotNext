@@ -40,6 +40,7 @@
 #include "import_dead.h"   // (imports no game pool covers given back)
 #include "import_hold.h"
 #include "import_reach.h"
+#include "kept_ranges.h"
 #include "mirror_budget.h"   // (mirror_budget's rule, by the card)
 #include "mirror_trim.h"
 #include "wb_learn.h"
@@ -5049,6 +5050,13 @@ void prefetch_chunks(uint64_t lo, uint64_t hi, uint64_t chunk) {
 /// would only mean more imports. RX_VK_IMPORT_CHUNK_MB=16: as before
 bool mirror_on();
 uint64_t import_chunk() {
+#ifdef __PROSPERO__
+    // (27/12/2026) 1 MB on the PS5, whose window gives an import all its memory before the driver has it: the game's uses are of 2 KB, of 200 KB, and with 4 MB for
+    // each (and import_span's 64 along the game's pools, and the unions of those) 900 MiB held nothing but zeros. Two tours of the same places: 976 MiB free at the
+    // least in Castle Town (355), 747 at Zora's Fountain (214, at 12.6 fps for 50.1). The settings files of the consoles until 0.3.1 all have the chunk's line, at 4,
+    // and none for the span: that is Auto here too. As before: RX_VK_IMPORT_CHUNK_MB=4 and RX_VK_IMPORT_SPAN_MB=64
+    if (settings_start().import_chunk_mb <= 0 || (settings_start().import_chunk_mb == 4 + 1 && settings_start().import_span_mb <= 0)) return 1ull << 20;
+#endif
     // (the import_chunk_mb setting, RX_VK_IMPORT_CHUNK_MB: 0 Auto; else the MB plus one, 1 by pool)
     static const uint64_t chunk =
         (uint64_t)(settings_start().import_chunk_mb > 0 ? settings_start().import_chunk_mb - 1 : mirror_on() ? 4 : 16) << 20;
@@ -5060,6 +5068,9 @@ uint64_t import_chunk() {
 /// takes the chunks of the game pools across its ends too (the import_span_mb setting, RX_VK_IMPORT_SPAN_MB: 0 Auto, 64;
 /// else the MB plus one, 1 not)
 uint64_t import_span() {
+#ifdef __PROSPERO__
+    if (settings_start().import_span_mb <= 0) return 0;   // (27/12/2026: import_chunk above)
+#endif
     static const uint64_t span = (uint64_t)(settings_start().import_span_mb > 0 ? settings_start().import_span_mb - 1 : 64) << 20;
     return span;
 }
@@ -5929,6 +5940,7 @@ void cut_cpu_words(const Pool& p, std::vector<VkBufferCopy>& runs) {
 // (Extracted from the table, not erased: the node, and the Pool in it, stay where they were, so the mirror's lists and
 // the pool cache still point at a live one.)
 std::deque<std::map<uint64_t, Pool>::node_type> retired_pools;
+kept_ranges::Kept retired_kept;   // (where they lie: kept_ranges.h)
 
 void retire_pool(std::map<uint64_t, Pool>::iterator it) {
     Pool* old = &it->second;
@@ -5946,6 +5958,7 @@ void retire_pool(std::map<uint64_t, Pool>::iterator it) {
     if (old->mstate == Pool::MIRROR_ON) old->inherit_pending = true, old->retired_epoch = mirror_epoch;
     pools_gen++;
     update_bind_stamp_fast();
+    retired_kept.add(old->lo, old->hi);
     retired_pools.push_back(imported_take(it));
     last_pool = nullptr;
     std::fill(std::begin(pool_cache), std::end(pool_cache), nullptr);
@@ -6615,8 +6628,9 @@ int memory_guest_imported(uint64_t lo, uint64_t hi) {
         if (it->second.hi > lo) return 1;
         if (import_reach::beyond(live_reach, it->second.lo, lo)) break;   // (none further down reaches lo: import_reach.h)
     }
-    for (const auto& nh : retired_pools)
-        if (nh.mapped().memory && nh.mapped().lo < hi && lo < nh.mapped().hi) return 1;
+    if (retired_kept.touches(lo, hi))   // (else none of them is there, without a look at each)
+        for (const auto& nh : retired_pools)
+            if (nh.mapped().memory && nh.mapped().lo < hi && lo < nh.mapped().hi) return 1;
     // (longshot, 11-13) and the idle pools given back (imports_give_back) whose memory is not freed yet: waiting for the GPU, or
     // for their wait on AMD and Intel. Not counted, the game's freed pages under them were decommitted while the driver still
     // had them imported, which faulted the device (hos_mem.c FreeMemoryPages)
@@ -7271,6 +7285,11 @@ static bool import_heap_pressed = false;
 void retired_imports_give_back() {   // (pools_mu held)
     using retired_give_back::Mode;
     const Mode mode = retired_mode();
+    // (ps5, 27/12/2026) Kept for the session none goes here, and the walk below only counts them: for the budget line's copy every 64th part, and for the log's
+    // line every 1200th. This is called at every part of a submission, and with imports of 1 MB there are over a thousand after five minutes
+    static uint64_t publish_parts, logged_epoch;
+    const bool publish = publish_parts++ % 64 == 0, tell = mirror_epoch - logged_epoch >= 1200;
+    if (mode == Mode::KEEP && !publish && !tell) return;
     // (longshot) The wait (Windows AMD and Intel, retired_mode): a retired pool's import is given back once the GPU is
     // past it and it has been retired for RX_VK_RETIRE_SECS seconds (default 30), oldest first; while the system heap
     // is past RX_VK_IMPORT_HIGH percent of its budget (default 85; 0: off) the wait is RX_VK_RETIRE_MIN_SECS seconds
@@ -7327,14 +7346,12 @@ void retired_imports_give_back() {   // (pools_mu held)
     }
     // (the budget line's copy, every 64th part: it is read every 600 presents, and the live pools are walked for it only then,
     // not at every part)
-    static uint64_t publish_parts;
-    if (publish_parts++ % 64 == 0) {
+    if (publish) {
         uint64_t live = 0;
         for (auto& [lo, p] : imported) live += p.hi - p.lo;
         account_publish(live, retired_bytes);
     }
-    static uint64_t logged_epoch;
-    if (mirror_epoch - logged_epoch >= 1200) {
+    if (tell) {
         logged_epoch = mirror_epoch;
         uint64_t live_bytes = 0;   // (only this line reads it: every live pool walked for it at every part, before)
         // (longshot) and of the live ones, those no game pool overlaps any more (the pools they were made for are gone: nothing

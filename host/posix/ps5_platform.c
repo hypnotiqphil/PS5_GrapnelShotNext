@@ -467,11 +467,12 @@ void hos_ps5_heap_pieces_line(char *buf, size_t cap) {
     if (!p.made && !p.refused && !p.full && !p.map_failed && !p.bad && !n && !p.driver_made && !p.ask_refused) return;
     snprintf(buf, cap, "%llu now (%llu MiB in %llu pieces), %llu made (%llu pieces, the smallest %llu KiB), %llu given back; not made: "
                        "%llu (no pieces large enough), %llu (no slot), %llu (a piece not mapped), %llu calls refused; the heap refused "
-                       "%llu blocks (the last %llu KiB); the driver's: %llu now (%llu MiB), %llu made, %llu asks refused for the floor",
+                       "%llu blocks (the last %llu KiB), and %llu at once after one; the driver's: %llu now (%llu MiB), %llu made, %llu asks refused for the floor",
              (unsigned long long)p.blocks, (unsigned long long)(p.bytes >> 20), (unsigned long long)p.pieces, (unsigned long long)p.made,
              (unsigned long long)p.pieces_made, (unsigned long long)p.smallest_kib, (unsigned long long)p.given_back,
              (unsigned long long)p.refused, (unsigned long long)p.full, (unsigned long long)p.map_failed, (unsigned long long)p.bad,
-             (unsigned long long)n, (unsigned long long)(heap_refusal.bytes >> 10), (unsigned long long)p.driver_blocks,
+             (unsigned long long)n, (unsigned long long)(heap_refusal.bytes >> 10), (unsigned long long)hos_heap_rested(),
+             (unsigned long long)p.driver_blocks,
              (unsigned long long)(p.driver_bytes >> 20), (unsigned long long)p.driver_made, (unsigned long long)p.ask_refused);
 }
 /* (2026-11-11) dlmalloc's trim of every arena (ps5_heap_pieces.c), for the memory watch: the bytes the heap holds less after
@@ -508,7 +509,10 @@ int __wrap_ps5p_heap_unmap(void *address, size_t bytes) {
     return r;
 }
 /* (inlined into the wrap: the growth by site below skips the allocator's own two frames, as before) */
+static uint64_t heap_now_ms(void) { return (uint64_t)(hos_ps5_since_start() * 1000.0); }
 static inline __attribute__((always_inline)) void *heap_map_counted(size_t bytes) {
+    /* (27/12/2026) refused a moment ago, and no memory came free since: the same answer at once (ps5_heap_pieces.c) */
+    if (hos_heap_rests(bytes, heap_now_ms, __atomic_load_n(&hos_ps5_free_estimate, __ATOMIC_RELAXED))) return (void *)-1;
     if (bytes >= ((size_t)32 << 20)) {
         const char *e = getenv("HOOKSHOT_PS5_MEMORY_FLOOR_MB");
         const uint64_t floor_mb = e ? strtoull(e, NULL, 0) : 768, want_mb = (bytes + (1u << 20) - 1) >> 20;
@@ -558,7 +562,10 @@ static inline __attribute__((always_inline)) void *heap_map_counted(size_t bytes
     const int slot = hos_heap_mapper_enter();
     void *const at = __real_ps5p_heap_map(bytes);
     hos_heap_mapper_leave(slot);
-    if (at == (void *)-1) heap_refusal_note(bytes);
+    if (at == (void *)-1) {
+        heap_refusal_note(bytes);
+        hos_heap_refused(bytes, heap_now_ms(), __atomic_load_n(&hos_ps5_free_estimate, __ATOMIC_RELAXED));
+    }
     return at;
 }
 int hos_ps5_release(void *p, size_t size);

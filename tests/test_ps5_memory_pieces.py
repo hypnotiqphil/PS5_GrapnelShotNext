@@ -214,6 +214,9 @@ static void *many(void *arg) {
     return NULL;
 }
 
+static uint64_t now;
+static uint64_t clock_ms(void) { return now; }
+
 int main(void) {
     static struct mem a, b;
     int said = 0;
@@ -299,6 +302,41 @@ int main(void) {
     printf("made of pieces for the driver: %llu, now %llu (%llu bytes); refused %llu; not mapped %llu\n", (unsigned long long)s.driver_made,
            (unsigned long long)s.driver_blocks, (unsigned long long)s.driver_bytes, (unsigned long long)s.ask_refused, (unsigned long long)s.map_failed);
     assert(s.driver_made > 300 && !s.driver_blocks && !s.driver_bytes && s.map_failed == 1);
+    /* 5: the heap after 23 minutes and 19 places (27/12/2026): 215 MiB free in 1,300 pieces, 9 of them of 1 MiB and more, 16,512 KiB asked for. As it was:
+       refused. And now: what the large pieces leave comes in small ones, every unit once; and all back after */
+    in_pieces(203, 5);
+    for (int k = 0; k < 9; k++) for (int i = 0; i < 22; i++) owner[UNITS - 1000 + k * 40 + i] = 0;   /* (nine of 1,408 KiB) */
+    hos_ps5_free_estimate = (int64_t)(free_units(NULL) * UNIT);
+    const uint64_t late = free_units(&largest);
+    printf("free: %llu MiB, the largest piece %llu KiB\n", (unsigned long long)(late * UNIT / MIB), (unsigned long long)(largest * 64));
+    const size_t block = 16512 * 1024;
+    for (int small = 0; small < 2; small++) {
+        if (small) unsetenv("HOOKSHOT_PS5_HEAP_PIECES_LAST_KB");
+        else setenv("HOOKSHOT_PS5_HEAP_PIECES_LAST_KB", "0", 1);
+        const int in = hos_heap_mapper_enter();
+        start = -1;
+        const int32_t r = __wrap_sceKernelAllocateDirectMemory(0, TOTAL, block, UNIT, 12, &start);
+        hos_heap_mapper_leave(in);
+        printf("%s\n", trail);
+        if (!small) { assert(r != 0 && free_units(NULL) == late); continue; }
+        assert(r == 0 && hos_heap_pieces_is(start) && free_units(NULL) == late - block / UNIT);
+        p = (void *)(VA0 + 970000 * UNIT);
+        assert(__wrap_sceKernelMapDirectMemory(&p, block, 0x33, 0x10, start, UNIT) == 0);
+        struct mem h = {.addr = VA0 + 970000 * UNIT, .size = block};
+        whole(&h);
+        unmap(p, block);
+        assert(__wrap_sceKernelReleaseDirectMemory(start, block) == 0 && free_units(NULL) == late);
+    }
+    /* 6: refused all the same: the same answer at once for a quarter of a second, until as much came free, and never for a smaller block */
+    assert(!hos_heap_rests(block, clock_ms, 0));
+    now = 5000, hos_heap_refused(block, now, 215 * MIB);
+    for (int k = 0; k < 1000; k++) assert(hos_heap_rests(block, clock_ms, 215 * MIB) && hos_heap_rests(2 * block, clock_ms, 214 * MIB));
+    assert(!hos_heap_rests(block - UNIT, clock_ms, 215 * MIB));                 /* (a smaller one may be had) */
+    assert(!hos_heap_rests(block, clock_ms, 215 * MIB + (int64_t)block));       /* (the memory for it came free) */
+    now = 5249; assert(hos_heap_rests(block, clock_ms, 215 * MIB));
+    now = 5250; assert(!hos_heap_rests(block, clock_ms, 215 * MIB));            /* (asked again) */
+    setenv("HOOKSHOT_PS5_HEAP_REST_MS", "0", 1), hos_heap_refused(block, now, 0);
+    assert(!hos_heap_rests(block, clock_ms, 0) && hos_heap_rested() == 2001);
     return 0;
 }
 """

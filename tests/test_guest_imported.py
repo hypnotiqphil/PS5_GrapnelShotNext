@@ -24,10 +24,12 @@ def main():
 #include <mutex>
 #include <vector>
 #include "import_reach.h"
+#include "kept_ranges.h"
 
 struct Pool { uint64_t lo, hi, memory; };
 std::map<uint64_t, Pool> imported;
 std::deque<decltype(imported)::node_type> retired_pools, evicted_pools;
+kept_ranges::Kept retired_kept;   // (where the retired ones lie: retire_pool)
 std::mutex pools_mu, bg_mu;
 std::map<uint64_t, uint64_t> bg_inflight;
 std::vector<std::pair<uint64_t, Pool>> bg_ready;
@@ -48,6 +50,7 @@ int main() {
         assert(memory_guest_imported(0x1000, 0x6000));
     };
     check();
+    retired_kept.add(0x2000, imported.at(0x2000).hi);
     retired_pools.push_back(imported.extract(0x2000));
     check();
     evicted_pools.swap(retired_pools);

@@ -8,7 +8,9 @@ RX_VK_MIRROR=0
 RX_VK_VRAM_MB=1024
 RADV_PS5_TASK_WORKGROUPS=65536
 HOOKSHOT_PS5_FAULT_KB=64
-RX_VK_IMPORT_CHUNK_MB=4
+# (1 MB at a time and nothing along with it: 4 and 64 filled 900 MB with zeros)
+RX_VK_IMPORT_CHUNK_MB=1
+RX_VK_IMPORT_SPAN_MB=0
 HOOKSHOT_PS5_STACK_MB=1
 # the title closes itself, with a line in the trail, when less than 192 MiB of direct memory is left
 HOOKSHOT_PS5_MEMORY_FLOOR_MB=192
