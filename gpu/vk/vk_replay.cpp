@@ -326,7 +326,9 @@ std::atomic<uint64_t> q_values{0};   // the fence values handed out (a submit or
                                          // a thread recorded is drained before another may take it)
 // (RX_VK_RECORDER=thread: the recorder thread named, and above normal priority as the render thread)
 // RX_VK_RECORDER_PIN (experiment): next = the physical core below the reserved one (the replay thread's: hos_reserved_cpus),
-// sibling = the reserved core itself (shares it with the replay thread), or a hex mask; unset: not pinned
+// sibling = the reserved core itself (shares it with the replay thread), or a hex mask; unset: not pinned. (ps5) unset: on the
+// rest of the render thread's half of the processor (CPUs 8, 9 and 12), whose cache the two then share: what the one writes the
+// other reads. The game's threads are on the other half (host/hos_thread.c ps5_game_cpus); 0: not pinned
 const bool rec_thread_hook = (::mkwvk::rec::g_thread_start_hook = [] {
     SetThreadDescription(GetCurrentThread(), L"mkw_vk recorder");
 #ifdef TRACY_ENABLE
@@ -334,8 +336,11 @@ const bool rec_thread_hook = (::mkwvk::rec::g_thread_start_hook = [] {
 #endif
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     const char* pin = getenv("RX_VK_RECORDER_PIN");
-    if (!pin || !*pin) return;
     const uint64_t reserved = host && host->reserved_cpus ? host->reserved_cpus() : 0;
+#ifdef __PROSPERO__
+    if ((!pin || !*pin) && reserved == 0xc00) pin = "1300";
+#endif
+    if (!pin || !*pin) return;
     uint64_t m = 0;
     if (!strcmp(pin, "next")) m = reserved ? reserved >> __builtin_popcountll(reserved) : 0;
     else if (!strcmp(pin, "sibling")) m = reserved;

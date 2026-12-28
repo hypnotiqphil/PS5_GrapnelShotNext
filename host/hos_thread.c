@@ -1377,6 +1377,7 @@ static const NameSpec *match_name_spec(const NameSpec *s, int n, const char *nam
    Every way, only among the cores the process may run on wholly (its affinity mask: process_cpus, #522). */
 #ifdef __PROSPERO__
 static int ps5_affinity_mode(void);   /* 0 all, 1 reserve, 2 pinned (HOOKSHOT_PS5_AFFINITY, below) */
+uint64_t hos_ps5_title_cpus(void);
 #endif
 /* (longshot) The cores that share the largest L3, on a CPU whose cores do not all share one of the same size: AMD's X3D CPUs
    with two CCDs (7900X3D, 7950X3D, 9900X3D, 9950X3D) have the 3D V-Cache on one CCD only (96 MB against 32 MB). Windows
@@ -1693,6 +1694,14 @@ uint64_t hos_reserved_cpus(void) {
         const char *async = getenv("RX_VK_ASYNC");   /* (the render thread's switch, read as vk_replay.cpp render_thread_mode reads it) */
         if (ps5_affinity_mode() != 1 && !(async && atoi(async))) return mask;
     }
+    /* (Grapnel Shot Next, 2026-12-27) A whole core for it: CPUs 10 and 11. Until then it had the last CPU the title may use, 12, which is half a core whose other half, 13, is the
+       console's own. Measured there in the same six full views of Castle Town and Kakariko (2,300 to 3,600 draws, where this thread is what a frame waits for), at 2,900 draws: 17.5 ms
+       of its work a frame for 19.0, 49.9 frames a second for 47.3. HOS_RESERVE_CORE_MASK=1000: as before, the game's threads and the recorder too (ps5_game_cpus) */
+    if ((hos_ps5_title_cpus() & 0x1fff) == 0x1fff) {
+        mask = 0xc00;
+        hos_log("vk: reserved core mask (the PS5's): %#llx, a whole core of the title's %#llx", (unsigned long long)mask, (unsigned long long)hos_ps5_title_cpus());
+        return mask;
+    }
 #endif
 #if defined(_WIN32)
     /* (longshot) none where the game is kept to the cores of the largest L3 (hos_cache_cpus): they are 8 cores on the CPUs
@@ -1745,10 +1754,23 @@ uint64_t hos_reserved_cpus(void) {
     return mask;
 }
 
+#ifdef __PROSPERO__
+/* (Grapnel Shot Next, 2026-12-27) The PS5's processor is two halves of four cores (CPUs 0 to 7, 8 to 15), each with a cache of 4 MB of its own, and memory far away (~140 ns). The render thread
+   spends most of its time waiting for memory, so with its core kept (hos_reserved_cpus) the game's threads stay on the first half, and what it works with stays in the second one's cache.
+   Measured on the console, the same six full views as there, at 2,900 draws: 15.4 ms of its work a frame (17.5 with its own core alone), 52.8 frames a second (49.9). With the game's own
+   upscaler 48.1 for 44.9. HOOKSHOT_PS5_GAME_CPUS=<hex mask>: these; 0: wherever the render thread is not, as before */
+static uint64_t ps5_game_cpus(uint64_t reserved) {
+    const char *e = getenv("HOOKSHOT_PS5_GAME_CPUS");
+    if (e && *e) return strtoull(e, NULL, 16);
+    return reserved == 0xc00 ? 0xff : 0;
+}
+#endif
 void hos_thread_pin(void *h, const char *name) {
     const uint64_t reserved = hos_reserved_cpus();
 #if defined(_WIN32)
     const uint64_t cache = hos_cache_cpus();   /* (longshot: the cores of the largest L3, when the CPU's differ) */
+#elif defined(__PROSPERO__)
+    const uint64_t cache = ps5_game_cpus(reserved);
 #else
     const uint64_t cache = 0;
 #endif
@@ -3228,9 +3250,10 @@ int hos_cv_sleep_at(void *cv, void *lk, unsigned ms, const char *file, int line)
    thread waiting 26 s for a virtual core whose limit is 250 ms: logs/game-run2) ----------------------------------------
 
    HOOKSHOT_PS5_AFFINITY:
-     all (default)  every thread on the title's CPUs (measured at start: 0x1fff, 0-12); CPU 12 is kept for the renderer's
-                    replay thread only when it runs (RX_VK_ASYNC=1). The 63c498e game kept it from the game's threads always
-     reserve        as on a PC: the last core (12) for the replay thread, the game's threads on the rest
+     all (default)  every thread on the title's CPUs (measured at start: 0x1fff, 0-12); a core (CPUs 10 and 11, until 27/12/2026
+                    CPU 12: hos_reserved_cpus) is kept for the renderer's replay thread only when it runs (RX_VK_ASYNC=1).
+                    The 63c498e game kept it from the game's threads always
+     reserve        as on a PC: that core for the replay thread, the game's threads on the rest
      pinned         (an experiment) a thread holding virtual core k runs on physical core k's first CPU (the title's pairs
                     are (0,1) (2,3) ... (10,11), 12 alone: PS5_Lichii's measure, ProsperoEden-cores.md), and on the other
                     CPUs (1,3,5,7,9,11,12) while it waits, is blocked or runs without a core, as are the threads
@@ -3306,7 +3329,8 @@ void hos_sched_describe(char *buf, size_t cap) {
                        "this thread %s %d on CPU %d",
              note, (unsigned long long)ps5_title_cpus, __builtin_popcountll(ps5_title_cpus), (unsigned long long)which, which_error,
              (unsigned long long)root, root_error, ps5_affinity_name(),
-             mode == 2 ? " (cores on their first CPUs, the rest shared)" : hos_reserved_cpus() ? " (CPU 12 kept for the replay)" : "",
+             mode == 2 ? " (cores on their first CPUs, the rest shared)" : hos_reserved_cpus() == 0xc00 ? " (CPUs 10 and 11 kept for the replay)" :
+             hos_reserved_cpus() == 0x1000 ? " (CPU 12 kept for the replay)" : hos_reserved_cpus() ? " (a core of the setting's kept for the replay)" : "",
              hos_ps5_policy_name(pol), prio, hos_ps5_current_cpu());
 }
 
