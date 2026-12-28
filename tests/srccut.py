@@ -26,8 +26,9 @@ __all__ = ["block", "between", "find", "CutError", "PACKED_SPIRV", "STAGE_MODULE
 
 # vk_shader.h's Stage holds its SPIR-V packed on the console, and vk_progcache.cpp gives a stage read from the cache its module
 # through stage_module and lets it go through stage_module_drop (the lazy shader modules: tests/test_lazy_modules.py has those). For
-# the checks that cut the cache's other functions, these before Stage and before them: a module of the driver's each, as on a PC
-PACKED_SPIRV = "struct PackedSpirv {};\n"
+# the checks that cut the cache's other functions, these before Stage and before them: a module of the driver's each, as on a PC, and
+# no small file of programs without their code (tests/test_light_programs.py)
+PACKED_SPIRV = "struct PackedSpirv { int64_t far_at = 0; };\n"
 STAGE_MODULES = """
 VkShaderModule stage_module(Stage&, const std::vector<uint32_t>& spirv, uint64_t key) { return make_module(spirv, key, nullptr); }
 void stage_module_drop(Stage& st) {
@@ -35,6 +36,7 @@ void stage_module_drop(Stage& st) {
     st.module = VK_NULL_HANDLE;
 }
 std::atomic<int64_t> loaded_dropped{0};
+inline std::unique_ptr<Program> program_from_light(uint64_t, const DiskRecord&) { return nullptr; }
 """
 
 

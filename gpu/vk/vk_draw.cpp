@@ -17807,6 +17807,12 @@ bool precompile_covers_notes() {
     return n == 2 || !compute_warm_plan().all;
 }
 std::string pipe_notes_file() { return pipe_notes_path(); }
+namespace {
+/// (Grapnel Shot Next) The packed notes as this start walked them, kept for the loads at the create calls: 8,900 of them are asked for by a
+/// save's first picture, and each was a read of its own, behind the game's large ones on a PS5's disk (light_programs.h). 8 MB. One
+/// noted later has its place past them, and no load asks for it. Never let go: a load may be reading it
+std::atomic<const std::vector<uint8_t>*> notes_held{nullptr};
+}   // namespace
 std::vector<NoteRef> pipe_notes_refs(bool* whole) {
     notes_pack_file();
     std::vector<NoteRef> refs;
@@ -17825,15 +17831,22 @@ std::vector<NoteRef> pipe_notes_refs(bool* whole) {
         std::unordered_map<uint64_t, size_t> seen;   // (a key noted again is the later note's: note_key_passed)
         uint8_t front[kFront];
         PipeNote probe{};   // (only its targets are filled in, for note_color_types)
-        // (packed records are read in order and whole: ~300 bytes each, and where one ends is where the next begins)
+        // (packed records are read in order: ~200 bytes each, and where one ends is where the next begins. The file whole, in one
+        // read: a seek and two reads for each of 39,335 were half a second of a PS5's start)
         auto full = std::make_unique<PipeNote>();
-        std::vector<uint8_t> scratch;
-        for (int64_t at = 16; packed;) {
-            if (_fseeki64(f, at, SEEK_SET)) break;
-            const int got = note_pack::read_record(f, (uint8_t*)full.get(), sizeof(PipeNote), scratch);
-            if (!got) break;
-            const int64_t here = at;
-            at += 4 + (int64_t)scratch.size();
+        auto file = std::make_unique<std::vector<uint8_t>>((size_t)16);   // (its head, read already: each record keeps its place)
+        while (packed && !feof(f) && !ferror(f)) {
+            const size_t had = file->size();
+            file->resize(had + (4u << 20));
+            file->resize(had + fread(file->data() + had, 1, 4u << 20, f));
+        }
+        for (size_t at = 16; packed;) {
+            size_t next = 0;
+            const int got = note_pack::record_in(file->data(), file->size(), at, (uint8_t*)full.get(), sizeof(PipeNote), &next);
+            if (got == -2) clearerr(f);   // (nothing after it can be found: not walked to the end)
+            if (!next) break;
+            const int64_t here = (int64_t)at;
+            at = next;
             if (got < 0 || !targets_ok(full->n, full->samples, full->topo) ||
                 !formats_ok(full->n, full->color_format, full->has_depth, full->depth_format))
                 continue;
@@ -17845,6 +17858,7 @@ std::vector<NoteRef> pipe_notes_refs(bool* whole) {
             if (fresh) refs.push_back(r);
             else refs[slot->second] = r;
         }
+        if (packed && programs_load_at_create()) file->shrink_to_fit(), notes_held.store(file.release(), std::memory_order_release);
         for (int64_t at = 16; !packed; at += (int64_t)sizeof(PipeNote)) {
             NoteRef r;
             if (_fseeki64(f, at, SEEK_SET) || fread(front, 1, kFront, f) != kFront) break;
@@ -17867,7 +17881,17 @@ std::vector<NoteRef> pipe_notes_refs(bool* whole) {
     if (taken) notes_restamp(pipe_notes_path(), head[0]);
     return refs;
 }
+int64_t pipe_note_bytes(int64_t at) {
+    const auto* const held = notes_held.load(std::memory_order_acquire);
+    return (at & note_pack::kInPacked) && held && (at & ~note_pack::kInPacked) < (int64_t)held->size() ? 0 : (int64_t)sizeof(PipeNote);
+}
 bool pipe_note_at(FILE* f, int64_t at, PipeNote* out) {
+    if (!pipe_note_bytes(at)) {
+        const auto& held = *notes_held.load(std::memory_order_acquire);
+        size_t next = 0;
+        return note_pack::record_in(held.data(), held.size(), (size_t)(at & ~note_pack::kInPacked), (uint8_t*)out, sizeof(PipeNote), &next) == 1 &&
+               note_sane(*out);
+    }
     if (!f || _fseeki64(f, at & ~note_pack::kInPacked, SEEK_SET)) return false;
     if (at & note_pack::kInPacked) {
         thread_local std::vector<uint8_t> scratch;

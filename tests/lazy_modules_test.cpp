@@ -4,7 +4,9 @@
 //   lazy_modules_test on | off | nothing
 #ifndef _WIN32
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
+#include <cerrno>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -23,12 +25,15 @@
 
 #include "../gpu/vk/compat/longshot_env.h"
 #include "../gpu/vk/pack_store.h"
+#include "../gpu/vk/light_programs.h"
 #include "zstd.h"
 
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); std::exit(1); } } while (0)
 #define VKAPI_ATTR
 #define VKAPI_CALL
 #define VK_NULL_HANDLE nullptr
+#define VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT 32u
+constexpr uint32_t VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT = 0x100, VK_PIPELINE_CREATE_LIBRARY_BIT_KHR = 0x800;
 
 using VkDevice = struct VkDevice_T*;
 using VkShaderModule = struct VkShaderModule_T*;
@@ -36,7 +41,13 @@ using VkPipelineCache = struct VkPipelineCache_T*;
 using VkPipeline = struct VkPipeline_T*;
 struct VkAllocationCallbacks;
 enum VkResult { VK_SUCCESS = 0, VK_ERROR_OUT_OF_HOST_MEMORY = -1, VK_ERROR_UNKNOWN = -13, VK_PIPELINE_COMPILE_REQUIRED = 1000297000 };
-enum VkStructureType { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO = 16 };
+enum VkStructureType { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO = 16, VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT = 1000462002 };
+struct VkPipelineShaderStageModuleIdentifierCreateInfoEXT {
+    VkStructureType sType{};
+    const void* pNext = nullptr;
+    uint32_t identifierSize = 0;
+    const uint8_t* pIdentifier = nullptr;
+};
 struct VkShaderModuleCreateInfo {
     VkStructureType sType{};
     size_t codeSize = 0;
@@ -76,6 +87,16 @@ struct Built {
 std::vector<Built> drv_built;
 uintptr_t drv_next = 0x1000;
 int drv_made = 0, drv_refuse_module_after = -1;
+// (its cache: the code it has finished pipelines of, by the modules' identifiers; here their first word again and again)
+std::map<std::vector<uint8_t>, std::vector<uint32_t>> drv_cache;
+int drv_by_id = 0;   // (the pipelines asked for by identifiers alone)
+std::vector<uint8_t> id_of(const std::vector<uint32_t>& code) {
+    std::vector<uint8_t> id(32);
+    uint64_t h = 14695981039346656037ull;
+    for (const uint32_t w : code) h = (h ^ w) * 1099511628211ull;
+    for (int i = 0; i < 32; i++) id[(size_t)i] = (uint8_t)(h >> (i % 8 * 8)) ^ (uint8_t)i;
+    return id;
+}
 VkResult drv_answer = VK_SUCCESS;
 VkResult drv_create_module(VkDevice, const VkShaderModuleCreateInfo* ci, const VkAllocationCallbacks*, VkShaderModule* out) {
     std::lock_guard lk(drv_mu);
@@ -96,9 +117,31 @@ std::vector<uint32_t> drv_code(VkShaderModule m) {   // (drv_mu held) a handle i
     CHECK(it != drv_modules.end());
     return it->second;
 }
+/// Stages with no module: each has to name one by its identifier, and the call may not ask for a compile. Null: such a call's answer is
+/// that there is nothing of it in the cache
+bool drv_named(const VkPipelineShaderStageCreateInfo* st, uint32_t n, uint32_t flags, Built& b, bool* cold) {
+    if (!n || st[0].module) return false;
+    drv_by_id++, *cold = false;
+    CHECK(flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
+    for (uint32_t k = 0; k < n; k++) {
+        const auto* id = (const VkPipelineShaderStageModuleIdentifierCreateInfoEXT*)st[k].pNext;
+        CHECK(!st[k].module && id && id->sType == VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT && id->identifierSize == 32);
+        CHECK(id->pNext == (const void*)(uintptr_t)st[k].stage);   // (what the stage had there, still there: the test's own mark)
+        const auto it = drv_cache.find(std::vector<uint8_t>(id->pIdentifier, id->pIdentifier + 32));
+        if (it == drv_cache.end()) *cold = true;
+        else b.code.push_back(it->second);
+    }
+    return true;
+}
 VkResult drv_graphics(VkDevice, VkPipelineCache, uint32_t n, const VkGraphicsPipelineCreateInfo* ci, const VkAllocationCallbacks*,
                       VkPipeline* out) {
     std::lock_guard lk(drv_mu);
+    bool cold = false;
+    if (Built b{ci[0].flags, ci[0].layout, {}}; n == 1 && drv_named(ci[0].pStages, ci[0].stageCount, ci[0].flags, b, &cold)) {
+        if (cold) return *out = nullptr, VK_PIPELINE_COMPILE_REQUIRED;
+        drv_built.push_back(std::move(b));
+        return *out = reinterpret_cast<VkPipeline>(drv_built.size()), VK_SUCCESS;
+    }
     for (uint32_t i = 0; i < n; i++) {
         Built b{ci[i].flags, ci[i].layout, {}};
         for (uint32_t k = 0; k < ci[i].stageCount; k++) b.code.push_back(drv_code(ci[i].pStages[k].module));
@@ -110,6 +153,12 @@ VkResult drv_graphics(VkDevice, VkPipelineCache, uint32_t n, const VkGraphicsPip
 VkResult drv_compute(VkDevice, VkPipelineCache, uint32_t n, const VkComputePipelineCreateInfo* ci, const VkAllocationCallbacks*,
                      VkPipeline* out) {
     std::lock_guard lk(drv_mu);
+    bool cold = false;
+    if (Built b{ci[0].flags, ci[0].layout, {}}; n == 1 && drv_named(&ci[0].stage, 1, ci[0].flags, b, &cold)) {
+        if (cold) return *out = nullptr, VK_PIPELINE_COMPILE_REQUIRED;
+        drv_built.push_back(std::move(b));
+        return *out = reinterpret_cast<VkPipeline>(drv_built.size()), VK_SUCCESS;
+    }
     for (uint32_t i = 0; i < n; i++) {
         drv_built.push_back({ci[i].flags, ci[i].layout, {drv_code(ci[i].stage.module)}});
         out[i] = drv_answer == VK_SUCCESS ? reinterpret_cast<VkPipeline>(drv_built.size()) : nullptr;
@@ -132,7 +181,12 @@ namespace mkwvk {
 using vkx::vkDestroyShaderModule;   // (as the renderer calls it: the loaded pointers)
 struct {
     VkDevice device = nullptr;
+    struct {
+        bool pipelineCreationCacheControl = true;
+    } vk13;
 } dev;
+std::string disk_path;
+#include "light_counts.inc"
 std::string told;
 template <class... A> void logf(const char* f, A... a) {
     char line[2048];
@@ -177,6 +231,109 @@ VkPipeline build(const std::vector<VkPipelineShaderStageCreateInfo>& st, VkResul
     const VkResult got = vkx::vkCreateGraphicsPipelines(dev.device, nullptr, 1, &ci, nullptr, &out);
     if (r) *r = got;
     return out;
+}
+}   // namespace mkwvk
+
+namespace mkwvk {
+/// A stage whose code is left where the program cache has it, as program_from_light makes them
+void far_stage(Stage& st, const std::vector<uint32_t>& code, int64_t at) {
+    auto far = std::make_shared<PackedSpirv>();
+    far->words = code.size(), far->key = 5, far->far_at = at, far->id_n = 32;
+    const auto id = id_of(code);
+    std::copy(id.begin(), id.end(), far->id);
+    st.module = reinterpret_cast<VkShaderModule>((uintptr_t)far.get() | 1);
+    st.packed = std::move(far);
+}
+VkResult build_as(const std::vector<VkPipelineShaderStageCreateInfo>& st, uint32_t flags, VkPipeline* out) {
+    VkGraphicsPipelineCreateInfo ci;
+    ci.flags = flags, ci.layout = 42, ci.stageCount = (uint32_t)st.size(), ci.pStages = st.data();
+    *out = reinterpret_cast<VkPipeline>(99);
+    return vkx::vkCreateGraphicsPipelines(dev.device, nullptr, 1, &ci, nullptr, out);
+}
+/// (Grapnel Shot Next) Programs read without their code: a pipeline that the driver's cache has is made by the modules' identifiers, with
+/// nothing read and no module made; one it has not is told to a caller who only asks, and made of the code, read then, for one who wants it
+void without_code() {
+    const std::vector<uint32_t> vs = spirv(11, 20000), fs = spirv(12, 9000), cs = spirv(13, 30000);
+    constexpr uint32_t ask = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT, lib = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+    disk_path = "far.bin";
+    FILE* const f = std::fopen(disk_path.c_str(), "wb");
+    CHECK(f && std::fwrite("something before it", 1, 19, f) == 19);
+    const auto add = [&](const std::vector<uint32_t>& c) {
+        const long at = std::ftell(f);
+        CHECK(std::fwrite(c.data(), 4, c.size(), f) == c.size());
+        return (int64_t)at;
+    };
+    Stage v, p, c;
+    far_stage(v, vs, add(vs)), far_stage(p, fs, add(fs)), far_stage(c, cs, add(cs));
+    CHECK(std::fclose(f) == 0);
+    std::vector<VkPipelineShaderStageCreateInfo> st{stage_of(v, 1), stage_of(p, 2)};
+    for (auto& s : st) s.pNext = (const void*)(uintptr_t)s.stage;
+    const int made = drv_made;
+    VkPipeline out;
+    // in no cache, and only the caches are asked: told so, nothing read
+    CHECK(build_as(st, 7 | ask, &out) == VK_PIPELINE_COMPILE_REQUIRED && !out && light_code_n == 0 && drv_made == made && light_cold == 1);
+    // in no cache, and wanted: its code read, the call the caller's own
+    CHECK(build_as(st, 7, &out) == VK_SUCCESS && out && light_code_n == 2 && drv_made == made + 2 && drv_alive() == 0);
+    CHECK(drv_built.back().code[0] == vs && drv_built.back().code[1] == fs && drv_built.back().flags == 7 && drv_built.back().layout == 42);
+    CHECK(light_code_bytes == (int64_t)(vs.size() + fs.size()) * 4 && light_pipes == 0);
+    // one of the two is known: not the pipeline, all the same
+    drv_cache[id_of(vs)] = vs;
+    CHECK(build_as(st, 7 | ask, &out) == VK_PIPELINE_COMPILE_REQUIRED && !out && light_code_n == 2);
+    // both: made, for either caller, and nothing read
+    drv_cache[id_of(fs)] = fs;
+    for (const uint32_t flags : {7u, 7u | ask}) {
+        const int by = drv_by_id;
+        CHECK(build_as(st, flags, &out) == VK_SUCCESS && out && drv_by_id == by + 1 && drv_built.back().layout == 42);
+        CHECK(drv_built.back().code[0] == vs && drv_built.back().code[1] == fs && light_code_n == 2 && drv_made == made + 2);
+    }
+    CHECK(light_pipes == 2 && st[0].module == v.module && st[1].module == p.module && st[0].pNext == (const void*)1);
+    // a pipeline library, or a driver that cannot be asked without a compile: of the code, as before
+    const int by = drv_by_id;
+    CHECK(build_as(st, 7 | lib, &out) == VK_SUCCESS && drv_built.back().flags == (7 | lib) && light_code_n == 4 && drv_by_id == by);
+    dev.vk13.pipelineCreationCacheControl = false;
+    CHECK(build_as(st, 7, &out) == VK_SUCCESS && light_code_n == 6 && drv_by_id == by);
+    dev.vk13.pipelineCreationCacheControl = true;
+    // beside a stage that has its code here: both are made modules of
+    Stage near;
+    near.module = stage_module(near, fs, 5);
+    CHECK(build({stage_of(v, 1), stage_of(near, 2)}) && drv_built.back().code[0] == vs && drv_built.back().code[1] == fs && drv_by_id == by);
+    // a compute program's
+    VkComputePipelineCreateInfo ci;
+    ci.stage = stage_of(c, 4), ci.stage.pNext = (const void*)4, ci.layout = 9, ci.flags = ask;
+    const int64_t read = light_code_n;
+    CHECK(vkx::vkCreateComputePipelines(dev.device, nullptr, 1, &ci, nullptr, &out) == VK_PIPELINE_COMPILE_REQUIRED && !out && light_code_n == read);
+    ci.flags = 0;
+    CHECK(vkx::vkCreateComputePipelines(dev.device, nullptr, 1, &ci, nullptr, &out) == VK_SUCCESS && out && light_code_n == read + 1);
+    CHECK(drv_built.back().code[0] == cs && drv_built.back().flags == 0 && drv_built.back().layout == 9 && drv_alive() == 0);
+    drv_cache[id_of(cs)] = cs;
+    CHECK(vkx::vkCreateComputePipelines(dev.device, nullptr, 1, &ci, nullptr, &out) == VK_SUCCESS && out && light_code_n == read + 1);
+    // several at once, with and without a cache's answer
+    drv_cache.erase(id_of(fs));
+    std::vector<std::thread> builders;
+    for (int t = 0; t < 4; t++)
+        builders.emplace_back([&] {
+            for (int i = 0; i < 25; i++) {
+                VkPipeline mine;
+                CHECK(build_as(st, 7, &mine) == VK_SUCCESS && mine);
+            }
+        });
+    for (auto& t : builders) t.join();
+    CHECK(drv_alive() == 0 && light_code_failed == 0 && light_code_n == read + 1 + 200);
+    // a code that is not there: no pipeline, and the driver is not given half of one
+    Stage lost;
+    far_stage(lost, spirv(14, 500), 1 << 30);
+    const size_t asked = drv_built.size();
+    CHECK(build_as({stage_of(lost, 0)}, 7, &out) == VK_ERROR_OUT_OF_HOST_MEMORY && !out && light_code_failed == 1 && drv_built.size() == asked);
+    // let go: a stand-in is nothing of the driver's, and there is nothing to give back
+    const std::weak_ptr<const PackedSpirv> had = v.packed;
+    stage_module_drop(v);
+    CHECK(!v.module && !v.packed && drv_alive() == 0);
+    vkDestroyShaderModule(dev.device, c.module, nullptr);
+    light = new light_programs::File;
+    told.clear();
+    lazy_modules_report();
+    CHECK(told.find("vk: programs without their code: ") != std::string::npos);
+    std::printf("without their code: %d pipelines by identifiers alone, %lld stages read\n", (int)light_pipes, (long long)light_code_n);
 }
 }   // namespace mkwvk
 
@@ -306,5 +463,6 @@ int main(int argc, char** argv) {
         CHECK(m.used == 0 && m.held == pack_store::kRegion && m.pieces == 1 && m.largest == m.held);
         std::printf("the packings had memory of their own, and all of it came back\n");
     }
+    without_code();
     return 0;
 }

@@ -36,6 +36,7 @@ std::string load_fallback_path();   // (longshot_load_start.txt beside the notes
 std::string pipe_notes_file();   // (longshot_pipelines.bin's path)
 /// The note at a place pipe_notes_refs gave, checked as every note read is. False: it does not read, or is not sane
 bool pipe_note_at(FILE* f, int64_t at, PipeNote* out);
+int64_t pipe_note_bytes(int64_t at);   // (what that reads from the file, about: nothing of a note the start kept)
 /// A note's pipeline for its program from the caches alone, nothing compiled: the start's cache first (what the prepare built is
 /// in memory there), then the driver's own. Null: no cache has it (*cold), or it failed
 VkPipeline pipeline_from_caches(const Program& p, const PipeNote& n, bool* cold);

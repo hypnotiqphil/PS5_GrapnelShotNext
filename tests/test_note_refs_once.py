@@ -43,6 +43,7 @@ RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 ROOT = Path(__file__).resolve().parents[1]
 
 DRIVER = r'''#define _CRT_SECURE_NO_WARNINGS 1
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstddef>
@@ -50,6 +51,7 @@ DRIVER = r'''#define _CRT_SECURE_NO_WARNINGS 1
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -87,6 +89,10 @@ struct PipeNote {
 /* NOTEREF */;
 std::vector<NoteRef> pipe_notes_refs(bool* whole = nullptr);   // (vk_pipelines.h)
 static void notes_pack_file() {}   // (these files stay whole records, as where the packed one could not be written)
+static bool at_create = false;     // (RX_VK_LOAD=create: the packed notes are kept for the loads)
+static bool programs_load_at_create() { return at_create; }
+static bool note_sane(PipeNote& n) { return n.topo != 0xBAD; }
+std::atomic<const std::vector<uint8_t>*> notes_held{nullptr};
 static std::string dir;
 std::string pipe_notes_path() { return dir + "longshot_pipelines.bin"; }
 // (stand-ins, put in place of the cut source's own calls: the opens of the notes, the walk's seeks, the file's size and time)
@@ -141,6 +147,7 @@ bool formats_ok(uint32_t n, const uint32_t color[8], uint32_t has_depth, uint32_
 void note_color_types(const PipeNote& n, uint8_t types[8]) { for (int i = 0; i < 8; i++) types[i] = (uint8_t)(n.color_format[i] * 3 + 1); }
 
 /* WALK */
+/* NOTE_AT */
 
 // (the walk before this change, as main 0de25c3e had it, but for a duplicate key, whose later note is the one kept now (a key
 // noted again after its old note was passed over): the reference every answer is compared with)
@@ -260,6 +267,48 @@ int main(int argc, char** argv) {
         agree("an empty file", 0);
         write({}, kStamp, sizeof(PipeNote), 5);
         agree("a cut head", 0);
+        // (Grapnel Shot Next: the file packed, as every start has it: read whole, walked in memory, each record by its place; and
+        // kept where the loads at the create calls ask for one note after the other, which then take none from the file)
+        const auto pack = [&](const std::vector<PipeNote>& v, const std::string& tail = "") {
+            FILE* f = fopen(pipe_notes_path().c_str(), "wb");
+            const uint64_t head[2] = {kStamp, sizeof(PipeNote) | note_pack::kPacked};
+            fwrite(head, 8, 2, f);
+            for (const PipeNote& n : v) CHECK(note_pack::write_record(f, (const uint8_t*)&n, sizeof n));
+            fwrite(tail.data(), 1, tail.size(), f);
+            fclose(f);
+        };
+        write(notes);
+        const std::vector<NoteRef> plain = pipe_notes_refs();
+        const std::string damaged("\xff\xff\xff\xff", 4), cut("\x40\x00\x00\x00half", 8);
+        for (const bool kept : {false, true})
+            for (const std::string& tail : {std::string(), cut, damaged}) {
+                at_create = kept;
+                pack(notes, tail);
+                bool whole = false;
+                const std::vector<NoteRef> refs = pipe_notes_refs(&whole);
+                CHECK(whole == (tail != damaged) && refs.size() == plain.size() && (notes_held.load() != nullptr) == kept);
+                FILE* f = fopen(pipe_notes_path().c_str(), "rb");
+                for (size_t i = 0; i < std::min(refs.size(), plain.size()); i++) {
+                    CHECK(refs[i].key == plain[i].key && refs[i].prog == plain[i].prog && refs[i].variant == plain[i].variant);
+                    CHECK(!memcmp(refs[i].vattr, plain[i].vattr, sizeof refs[i].vattr) && (refs[i].at & note_pack::kInPacked));
+                    PipeNote got{};
+                    CHECK(pipe_note_bytes(refs[i].at) == (kept ? 0 : rec));
+                    CHECK(pipe_note_at(kept ? nullptr : f, refs[i].at, &got) && got.key == refs[i].key);
+                    CHECK(!memcmp((const void*)&got, (const void*)&notes[(size_t)((plain[i].at - 16) / rec)], sizeof got));
+                }
+                // (noted after the walk: past what was kept, read from the file)
+                if (kept && tail.empty() && f) {
+                    fseek(f, 0, SEEK_END);
+                    const int64_t at = ftell(f);
+                    FILE* more = fopen(pipe_notes_path().c_str(), "ab");
+                    const PipeNote late = make(77);
+                    CHECK(note_pack::write_record(more, (const uint8_t*)&late, sizeof late) && !fclose(more));
+                    PipeNote got{};
+                    CHECK(pipe_note_bytes(at | note_pack::kInPacked) == rec && pipe_note_at(f, at | note_pack::kInPacked, &got) && got.key == 77);
+                }
+                if (f) fclose(f);
+            }
+        at_create = false;
         write(some(3), kStamp + 1);
         agree("a wrong stamp", 0);
         write(some(3), kStamp, sizeof(PipeNote) + 8);
@@ -459,7 +508,7 @@ def fixture(draw, pipelines):
     start = between(draw, "struct StartNoteRefs {", "/// (longshot, RX_VK_LOAD=create) The first start after a preparation",
                     where="gpu/vk/vk_draw.cpp")
     for anchor, text, n in ((KEPT_TEST, start, 1), (KEEP, start, 1), (SIZE_OF_ID, start, 1), (WHOLE, walk, 1),
-                            (WALK_OPEN, walk, 1), (WALK_SEEK, walk, 4), (ID_OPEN, start, 1), (ID_CALLS[0], start, 1),
+                            (WALK_OPEN, walk, 1), (WALK_SEEK, walk, 3), (ID_OPEN, start, 1), (ID_CALLS[0], start, 1),
                             (ID_CALLS[1], start, 1)):
         if text.count(anchor) != n:
             raise SystemExit("FAIL: gpu/vk/vk_draw.cpp does not have %r %d times (the check and its broken variants cut it)"
@@ -470,7 +519,9 @@ def fixture(draw, pipelines):
     return (DRIVER.replace("/* NOTEREF */", block(pipelines, "struct NoteRef {", where="gpu/vk/vk_pipelines.h"))
             .replace("/* TARGETS_OK */", block(draw, "bool targets_ok(uint32_t n, uint32_t samples, uint32_t topo) {",
                                                where="gpu/vk/vk_draw.cpp"))
-            .replace("/* WALK */", walk).replace("/* START */", start))
+            .replace("/* WALK */", walk).replace("/* START */", start)
+            .replace("/* NOTE_AT */", "\n".join(block(draw, m, where="gpu/vk/vk_draw.cpp")
+                                               for m in ("int64_t pipe_note_bytes(int64_t at) {", "bool pipe_note_at(FILE* f, int64_t at, PipeNote* out) {"))))
 
 
 def run(cxx, code, tmp, name, part="all"):

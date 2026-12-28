@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -52,6 +53,7 @@
 #include "vk_paths.h"
 #include "spirv_pack.h"
 #include "pack_store.h"
+#include "light_programs.h"
 #include "vk_internal.h"
 #include "vk_progcache.h"
 #include "prepare_workers.h"
@@ -155,6 +157,8 @@ constexpr size_t kIdxEntry = 20;
 constexpr uint32_t kCompressedKind = 16;   // (a zstd record: 8-byte unpacked size, then the frame)
 constexpr size_t kZstdHead = 20;           // (the zstd cache's record head: key, stored size, kind; the old cache's is 16)
 
+/// (Grapnel Shot Next) the file of programs without their code, opened, and each record it has told so (below, with the lazy modules)
+void light_open(const std::string& cache, uint64_t stamp, std::vector<std::pair<uint64_t, DiskRecord>>& order);
 void idx_put(std::vector<uint8_t>& o, uint64_t key, uint64_t size, uint32_t kind) {
     uint8_t e[kIdxEntry];
     std::memcpy(e, &key, 8), std::memcpy(e + 8, &size, 8), std::memcpy(e + 16, &kind, 4);
@@ -710,6 +714,7 @@ void disk_init() {
                     scanned++;
                 }
                 if (scanned) idx_whole = false;
+                light_open(path, stamp, order);
                 for (const auto& [key, d] : order) disk_records[key].push_back(d);
                 if (idx_n && !idx_whole)
                     logf("vk: program cache index: %zu records from it, %zu more read from the cache", idx_n, scanned);
@@ -1020,6 +1025,57 @@ bool program_cache_payload(const uint8_t* stored, size_t stored_size, uint32_t k
     return true;
 }
 
+// ---- (Grapnel Shot Next) the kept programs without their code: light_programs.h says why ----
+light_programs::File* light = nullptr;   // (set once, as the cache is opened, before any record is read; never closed)
+std::atomic<bool> ids_there{false};
+std::atomic<int64_t> light_read{0}, light_not_read{0}, light_pipes{0}, light_cold{0}, light_code_n{0}, light_code_bytes{0},
+    light_code_ns{0}, light_code_failed{0};
+void* pack_region(size_t bytes);
+/// Room for the file's frames: on the console its flexible memory, which nothing else of ours uses once no code is kept packed
+uint8_t* light_room(size_t bytes) {
+#ifdef __PROSPERO__
+    return (uint8_t*)pack_region((bytes + 0xFFFF) & ~(size_t)0xFFFF);
+#else
+    (void)bytes;
+    return nullptr;
+#endif
+}
+std::string light_path_of(const std::string& cache) { return cache.substr(0, cache.size() - 4) + ".light"; }
+bool light_wanted() {
+    static const bool on = [] {
+        const char* e = getenv("RX_VK_LIGHT_PROGRAMS");
+        return !(e && *e) || !env_value_off(e);
+    }();
+    return on && lazy_modules_on() && !disk_zstd;
+}
+/// The kind of the driver's module identifiers. False: it has none
+bool identifiers_kind(uint8_t uuid[light_programs::kUuid]) {
+    if (!ids_there.load(std::memory_order_acquire)) return false;
+    VkPhysicalDeviceShaderModuleIdentifierPropertiesEXT ip{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_PROPERTIES_EXT};
+    VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    p2.pNext = &ip;
+    vkGetPhysicalDeviceProperties2(dev.physical, &p2);
+    std::memcpy(uuid, ip.shaderModuleIdentifierAlgorithmUUID, light_programs::kUuid);
+    return true;
+}
+/// (disk_init) the file opened, and each record of the cache it names told so
+void light_open(const std::string& cache, uint64_t stamp, std::vector<std::pair<uint64_t, DiskRecord>>& order) {
+    uint8_t uuid[light_programs::kUuid];
+    if (!light_wanted() || order.empty()) return;
+    if (!identifiers_kind(uuid)) return logf("vk: programs without their code: not used, the driver's modules have no identifiers");
+    const auto t0 = std::chrono::steady_clock::now();
+    auto f = std::make_unique<light_programs::File>();
+    if (const char* why = f->open(light_path_of(cache), stamp, uuid, light_room))
+        return logf("vk: programs without their code: %s: %s: each is read whole, as before", light_path_of(cache).c_str(), why);
+    size_t n = 0;
+    for (; n < order.size() && f->names(n, order[n].first, order[n].second.at); n++) order[n].second.light = (uint32_t)n + 1;
+    if (!n) return logf("vk: programs without their code: %s names none of this cache's: each is read whole, as before", light_path_of(cache).c_str());
+    logf("vk: programs without their code: %zu of the cache's %zu, %llu KB read in %.1f ms (RX_VK_LIGHT_PROGRAMS=0: each whole, as before)",
+         n, order.size(), (unsigned long long)(f->bytes() >> 10),
+         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    light = f.release();
+}
+
 // ---- (ps5, lot 87) Lazy shader modules: from Longshot Oberon by rimidalv333 (GPL-3.0, github.com/rimidalv333/longshot-oberon, c9067b7,
 // gpu/vk/vk_progcache.cpp "Lazy shader modules" and RX_VK_DROP_PACKED), adapted here ----
 // Each stage of a program read from the program cache kept a VkShaderModule for the whole session, and RADV's
@@ -1045,6 +1101,11 @@ struct PackedSpirv {
     std::vector<uint8_t> own;     // (what the store had no room for: the heap's, as everything was before the store)
     size_t words = 0;
     uint64_t key = 0;
+    // (Grapnel Shot Next, light_programs.h: not packed here at all, but left in the program cache at this place (0: it is packed), with
+    // what the driver knows its module by)
+    int64_t far_at = 0;
+    uint32_t id_n = 0;
+    uint8_t id[VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT]{};
     PackedSpirv() = default;
     PackedSpirv(const PackedSpirv&) = delete;
     PackedSpirv& operator=(const PackedSpirv&) = delete;
@@ -1133,12 +1194,41 @@ VkShaderModule lazy_pack(Stage& st, const std::vector<uint32_t>& spirv, uint64_t
     st.packed = p;
     return reinterpret_cast<VkShaderModule>((uintptr_t)p.get() | 1);
 }
+/// The code of a stand-in that has only its place, read from the program cache (each by its place, past the stream: any thread, no lock)
+bool far_code(const PackedSpirv& p, std::vector<uint32_t>& spirv) {
+    const auto t0 = std::chrono::steady_clock::now();
+    static std::mutex mu;
+    static FILE* const in = fopen(disk_path.c_str(), "rb");
+    size_t done = 0;
+    const size_t bytes = spirv.size() * 4;
+#ifndef _WIN32
+    (void)mu;
+    while (in && done < bytes) {
+        const ssize_t got = pread((fileno)(in), (uint8_t*)spirv.data() + done, bytes - done, (off_t)(p.far_at + (int64_t)done));
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) break;
+        done += (size_t)got;
+    }
+#else
+    std::lock_guard lk(mu);
+    if (in && _fseeki64(in, p.far_at, SEEK_SET) == 0) done = fread(spirv.data(), 1, bytes, in);
+#endif
+    light_code_n++, light_code_bytes += (int64_t)done;
+    light_code_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
+    if (done == bytes) return true;
+    if (light_code_failed++ < 20)
+        logf("vk: programs without their code: the code of program %016llx at %lld did not read", (unsigned long long)p.key, (long long)p.far_at);
+    return false;
+}
 /// A real module of a stand-in's SPIR-V (VK_NULL_HANDLE: not made)
 VkShaderModule lazy_make(VkShaderModule tagged) {
     const PackedSpirv* p = lazy_of(tagged);
     std::vector<uint32_t> spirv(p->words);
-    const size_t got = ZSTD_decompress(spirv.data(), spirv.size() * 4, p->z, p->stored);
-    if (ZSTD_isError(got) || got != spirv.size() * 4) return lazy_made_failed++, VK_NULL_HANDLE;
+    if (p->far_at) {
+        if (!far_code(*p, spirv)) return lazy_made_failed++, VK_NULL_HANDLE;
+    } else if (const size_t got = ZSTD_decompress(spirv.data(), spirv.size() * 4, p->z, p->stored); ZSTD_isError(got) || got != spirv.size() * 4) {
+        return lazy_made_failed++, VK_NULL_HANDLE;
+    }
     VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     ci.codeSize = spirv.size() * 4, ci.pCode = spirv.data();
     VkShaderModule m = VK_NULL_HANDLE;
@@ -1160,6 +1250,34 @@ bool lazy_stages(const VkPipelineShaderStageCreateInfo* in, uint32_t n, std::vec
     }
     return true;
 }
+/// (Grapnel Shot Next) Whether these stages can be asked for by their identifiers alone: every one a stand-in that has only its
+/// code's place. Then out has them so, and ids what they point to
+bool by_identifiers(const VkPipelineShaderStageCreateInfo* in, uint32_t n, std::vector<VkPipelineShaderStageCreateInfo>& out,
+                    std::vector<VkPipelineShaderStageModuleIdentifierCreateInfoEXT>& ids) {
+    for (uint32_t i = 0; i < n; i++)
+        if (!lazy_tagged(in[i].module) || !lazy_of(in[i].module)->far_at) return false;
+    out.assign(in, in + n), ids.resize(n);
+    for (uint32_t i = 0; i < n; i++) {
+        const PackedSpirv* const p = lazy_of(in[i].module);
+        ids[i] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT, in[i].pNext, p->id_n, p->id};
+        out[i].module = VK_NULL_HANDLE, out[i].pNext = &ids[i];
+    }
+    return n != 0;
+}
+/// A pipeline asked for so: a cache has it, or the driver says that it would have to compile. made: the call's own answer is had (a
+/// caller who only asks the caches is told the same); else its code is wanted, and the call goes on as before
+template <class Info, class Call>
+bool asked_by_identifiers(const Info& ci, const VkPipelineShaderStageCreateInfo* stages, uint32_t n, const Call& call, VkResult* r) {
+    std::vector<VkPipelineShaderStageCreateInfo> st;
+    std::vector<VkPipelineShaderStageModuleIdentifierCreateInfoEXT> ids;
+    if (!dev.vk13.pipelineCreationCacheControl || (ci.flags & VK_PIPELINE_CREATE_LIBRARY_BIT_KHR) || !by_identifiers(stages, n, st, ids)) return false;
+    Info c = ci;
+    c.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+    *r = call(c, st.data());
+    if (*r == VK_SUCCESS) return light_pipes++, true;
+    light_cold++;
+    return *r == VK_PIPELINE_COMPILE_REQUIRED && (ci.flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
+}
 void lazy_drop(std::vector<VkShaderModule>& temps) {
     for (VkShaderModule m : temps) real_destroy_module(dev.device, m, nullptr);
 }
@@ -1170,6 +1288,10 @@ VKAPI_ATTR VkResult VKAPI_CALL lazy_create_graphics(VkDevice d, VkPipelineCache 
     for (uint32_t i = 0; i < count && !any; i++)
         for (uint32_t k = 0; k < ci[i].stageCount && !any; k++) any = ci[i].pStages && lazy_tagged(ci[i].pStages[k].module);
     if (!any) return real_graphics(d, cache, count, ci, a, out);
+    if (VkResult r; count == 1 && asked_by_identifiers(ci[0], ci[0].pStages, ci[0].stageCount, [&](VkGraphicsPipelineCreateInfo& c, const auto* st) {
+            c.pStages = st;
+            return real_graphics(d, cache, 1, &c, a, out);
+        }, &r)) return r;
     std::vector<VkGraphicsPipelineCreateInfo> c2(ci, ci + count);
     std::vector<std::vector<VkPipelineShaderStageCreateInfo>> st(count);
     std::vector<VkShaderModule> temps;
@@ -1192,6 +1314,10 @@ VKAPI_ATTR VkResult VKAPI_CALL lazy_create_compute(VkDevice d, VkPipelineCache c
     bool any = false;
     for (uint32_t i = 0; i < count && !any; i++) any = lazy_tagged(ci[i].stage.module);
     if (!any) return real_compute(d, cache, count, ci, a, out);
+    if (VkResult r; count == 1 && asked_by_identifiers(ci[0], &ci[0].stage, 1, [&](VkComputePipelineCreateInfo& c, const auto* st) {
+            c.stage = *st;
+            return real_compute(d, cache, 1, &c, a, out);
+        }, &r)) return r;
     std::vector<VkComputePipelineCreateInfo> c2(ci, ci + count);
     std::vector<VkShaderModule> temps;
     for (uint32_t i = 0; i < count; i++) {
@@ -1299,6 +1425,11 @@ void lazy_modules_report() {
          (long long)lazy_stages_n.load(), plain, packed, packed - freed, (long long)lazy_made.load(), (long long)lazy_made_failed.load(),
          (long long)loaded_dropped.load(), (long long)program_cache_remade(), (long long)grave_freed_n.load(std::memory_order_relaxed),
          freed, drop_packed_on() ? "" : " (RX_VK_DROP_PACKED=0)", (long long)lazy_free_mb());
+    if (light)
+        logf("vk: programs without their code: %lld read so (%lld did not read), their pipelines: %lld by their identifiers, %lld in no cache; "
+             "the code of %lld stages read for that, %lld KB in %.1f ms (%lld did not read)", (long long)light_read.load(),
+             (long long)light_not_read.load(), (long long)light_pipes.load(), (long long)light_cold.load(), (long long)light_code_n.load(),
+             (long long)light_code_bytes.load() >> 10, light_code_ns.load() / 1e6, (long long)light_code_failed.load());
     if (!packs()) return;
     const pack_store::Store::Stats m = packs()->stats();
     logf("vk: the packings' own memory (flexible, not direct; RX_VK_PACK_FLEX=0: the heap's): %lld KB of them in %lld MB from %#llx, %lld free "
@@ -1307,6 +1438,120 @@ void lazy_modules_report() {
          (long long)(m.largest >> 10), (long long)std::max<int64_t>(packed - freed - (int64_t)(m.used >> 10), 0));
 }
 // ---- (ps5, lot 87) end of the lazy shader modules ----
+
+// ---- (Grapnel Shot Next) the kept programs without their code: light_programs.h. A record there: the key and the place of the program
+// cache's record, that record's head and stage count as they lie, and for each stage its two words, how many words of code there are
+// and where in the record, the driver's identifier for them, their three counts, then its c1 and its Info as they lie ----
+namespace {
+/// (on a copy of an Info as a record has it) the members get_info makes anew are pointers of the run that wrote them: noughts
+void info_without_pointers(uint8_t* raw) {
+    static const Shader::Info i{};
+#define NOUGHT(m) std::memset(raw + ((const uint8_t*)&i.m - (const uint8_t*)&i), 0, sizeof i.m)
+    NOUGHT(constant_buffer_descriptors);
+    NOUGHT(storage_buffers_descriptors);
+    NOUGHT(texture_buffer_descriptors);
+    NOUGHT(image_buffer_descriptors);
+    NOUGHT(texture_descriptors);
+    NOUGHT(image_descriptors);
+    NOUGHT(legacy_stores_mapping);
+    NOUGHT(handle_programs);
+#undef NOUGHT
+}
+/// A record of the program cache (its payload, whole) as the light file has it. False: not one to have there
+bool light_record(uint64_t key, const DiskRecord& d, const uint8_t* payload, PFN_vkGetShaderModuleCreateInfoIdentifierEXT identify,
+                  std::vector<uint8_t>& out) {
+    out.clear();
+    Reader r{payload, payload + d.size};
+    Program p;
+    get_head(r, p);
+    const uint64_t n = r.count(1);
+    if (r.bad || !n || n > 8) return false;
+    put(out, key), put(out, (uint64_t)d.at);
+    put_bytes(out, payload, (size_t)(r.p - payload));
+    for (uint64_t k = 0; k < n; k++) {
+        const int nvn_stage = r.get<int>();
+        const auto vk_stage = r.get<VkShaderStageFlagBits>();
+        const uint64_t code_at = (uint64_t)(r.p + 8 - payload);
+        std::vector<uint32_t> spirv;
+        int64_t store_at = 0;
+        if (!get_code(r, spirv, &store_at) || store_at || spirv.empty()) return false;
+        VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        ci.codeSize = spirv.size() * 4, ci.pCode = spirv.data();
+        VkShaderModuleIdentifierEXT id{VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT};
+        identify(dev.device, &ci, &id);
+        if (!id.identifierSize || id.identifierSize > sizeof id.identifier) return false;
+        put(out, nvn_stage), put(out, vk_stage), put(out, (uint64_t)spirv.size()), put(out, code_at);
+        put(out, id.identifierSize), put_bytes(out, id.identifier, sizeof id.identifier);
+        put(out, (uint32_t)fallback_size::spirv_phis(spirv.data(), spirv.size()));
+        put(out, (uint32_t)fallback_size::spirv_calls(spirv.data(), spirv.size()));
+        put(out, (uint32_t)fallback_lanes::spirv_lane_free(spirv.data(), spirv.size()));
+        const uint8_t* const c1_at = r.p;
+        std::vector<uint8_t> c1;
+        r.list(c1);
+        const uint8_t* const info_at = r.p;
+        Shader::Info info;
+        get_info(r, info);
+        if (r.bad) return false;
+        put_bytes(out, c1_at, (size_t)(info_at - c1_at));
+        const size_t raw = out.size();
+        put_bytes(out, info_at, (size_t)(r.p - info_at));
+        info_without_pointers(out.data() + raw);
+    }
+    return true;
+}
+thread_local bool light_not_now = false;   // (RX_VK_LIGHT_VERIFY's own reads)
+bool light_as_whole(const Program& p, const DiskRecord& d);
+/// A kept program without its code, ready: its stages' modules are stand-ins that name their code's place. nullptr: none, or one
+/// that does not read: the record is read whole, as before
+std::unique_ptr<Program> program_from_light(uint64_t key, const DiskRecord& d) {
+    if (!light || !d.light || light_not_now || !lazy_ready.load(std::memory_order_acquire) || driver_faulted_program(key)) return nullptr;
+    static thread_local std::vector<uint8_t> plain;
+    auto p = std::make_unique<Program>();
+    const bool ok = [&] {
+        if (!light->read(d.light - 1, plain)) return false;
+        Reader r{plain.data(), plain.data() + plain.size()};
+        if (r.get<uint64_t>() != key || r.get<uint64_t>() != (uint64_t)d.at) return false;
+        p->key = key;
+        get_head(r, *p);
+        p->variant = answers_hash(*p);
+        const uint64_t n = r.count(1);
+        if (r.bad || !n || n > 8) return false;
+        p->stages.resize((size_t)n);
+        for (Stage& st : p->stages) {
+            st.nvn_stage = r.get<int>();
+            st.vk_stage = r.get<VkShaderStageFlagBits>();
+            st.code_words = r.get<uint64_t>();
+            st.code_at = d.at + (int64_t)r.get<uint64_t>();
+            st.record_at = d.at, st.record_size = d.size;
+            auto far = std::make_shared<PackedSpirv>();
+            far->words = (size_t)st.code_words, far->key = key, far->far_at = st.code_at;
+            far->id_n = r.get<uint32_t>();
+            if (!r.has(sizeof far->id)) return false;
+            std::memcpy(far->id, r.p, sizeof far->id), r.p += sizeof far->id;
+            st.phis = r.get<uint32_t>(), st.calls = r.get<uint32_t>(), st.lane_free = r.get<uint32_t>() != 0;
+            r.list(st.c1);
+            get_info(r, st.info);
+            if (r.bad || !st.code_words || !far->id_n || far->id_n > sizeof far->id || st.code_words * 4 > d.size) return false;
+            st.module = reinterpret_cast<VkShaderModule>((uintptr_t)far.get() | 1);
+            st.packed = std::move(far);
+        }
+        return answers_fit(*p, p->answers);
+    }();
+    static const bool verify = env_on("RX_VK_LIGHT_VERIFY");
+    if (!ok || (verify && !light_as_whole(*p, d))) {
+        if (light_not_read++ < 20)
+            logf("vk: programs without their code: program %016llx (record %u, at %lld) %s: read whole", (unsigned long long)key, d.light - 1,
+                 (long long)d.at, ok ? "is not what the program cache has" : "did not read");
+        return nullptr;
+    }
+    light_read++;
+    descriptor_arrays_note(*p);
+    p->ready.store(true, std::memory_order_release);
+    return p;
+}
+}   // namespace
+void program_cache_identifiers_on() { ids_there.store(true, std::memory_order_release); }
+int64_t program_cache_bytes(const DiskRecord& d) { return light && d.light ? (int64_t)light->stored(d.light - 1) : (int64_t)d.size; }
 
 /// The kept variants of key read from the file (in: a handle on it, used under mu when given) and made ready, to variants
 void program_cache_read(FILE* in, std::mutex* mu, uint64_t key, const std::vector<DiskRecord>& recs,
@@ -1321,6 +1566,11 @@ void program_cache_read(FILE* in, std::mutex* mu, uint64_t key, const std::vecto
                 if (programs_in_play.load(std::memory_order_relaxed) && !use_counters.background) census.play_loads++, census.play_load_ns += ns;
             }
         } counted;
+        if (std::unique_ptr<Program> p = program_from_light(key, d)) {
+            variants.push_back(std::move(p));
+            st_cache_hits++;
+            continue;
+        }
         const size_t head_size = disk_zstd ? kZstdHead : 16;
         std::vector<uint8_t> data(head_size + d.size);   // (with its head: the key, size and kind are checked against the file's)
         {
@@ -1357,6 +1607,7 @@ void program_cache_read(FILE* in, std::mutex* mu, uint64_t key, const std::vecto
         p->variant = answers_hash(*p);
         const uint64_t n = r.count(1);
         bool ok = !r.bad && n <= 8;   // (a program has at most a few stages)
+        if (ok) p->stages.reserve((size_t)n);   // (none moved: a move leaves an Info's filler bytes behind, and light_as_whole compares them)
         for (uint64_t k = 0; ok && k < n; k++) {
             p->stages.emplace_back();
             Stage& st = p->stages.back();
@@ -1435,6 +1686,9 @@ std::unique_ptr<Program> program_cache_read_light(FILE* in, std::mutex* mu, uint
             if (programs_in_play.load(std::memory_order_relaxed) && !use_counters.background) census.play_loads++, census.play_load_ns += ns;
         }
     } counted;
+    if (std::unique_ptr<Program> p = program_from_light(key, d)) {
+        if (p->compute) return p;   // (its code_words 0: nothing of it is left to read before its pipeline is asked for)
+    }
     std::vector<uint8_t> front(16 + std::min(d.size, kFront));
     {
         std::unique_lock<std::mutex> lk;
@@ -1943,6 +2197,7 @@ int64_t program_cache_remade() { return module_remake::remade.load(std::memory_o
 
 size_t program_cache_drop_loaded(Program& p) {
     if (p.compute || p.failed || p.fallback || p.stages.empty()) return 0;
+    if (p.stages[0].packed && p.stages[0].packed->far_at) return 0;   // (without its code: nothing to let go, and nothing to make again)
     for (const Stage& st : p.stages)
         if (st.module && (!st.code_words || !st.record_size || !st.code_at)) return 0;   // (not remade from the file: kept)
     const module_remake::KeyVariant kv{p.key, p.variant};
@@ -2198,6 +2453,142 @@ void program_cache_each(const std::function<void(const KeptProgram&)>& fn) {
     for (unsigned i = 1; i < std::min<size_t>({cpus, 16u, (all.size() + kRun - 1) / kRun}); i++) threads.emplace_back(worker);
     worker();
     for (std::thread& t : threads) t.join();
+}
+
+// ---- (Grapnel Shot Next) the file of programs without their code, made and checked ----
+namespace {
+/// Every record of the cache in the file's order, those read in already with them
+std::vector<std::pair<uint64_t, DiskRecord>> all_records() {
+    std::vector<std::pair<uint64_t, DiskRecord>> all;
+    std::lock_guard lk(disk_mu);
+    for (const auto* list : {&disk_records, &disk_taken})
+        for (const auto& kv : *list)
+            for (const DiskRecord& d : kv.second) all.push_back({kv.first, d});
+    std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) { return a.second.at < b.second.at; });
+    return all;
+}
+/// (RX_VK_LIGHT_VERIFY=1, a test) Whether p, read without its code, is what its whole record gives, and the light record what would be
+/// made of it now
+bool light_as_whole(const Program& p, const DiskRecord& d) {
+    static const auto identify =
+        (PFN_vkGetShaderModuleCreateInfoIdentifierEXT)vkGetDeviceProcAddr(dev.device, "vkGetShaderModuleCreateInfoIdentifierEXT");
+    std::vector<uint8_t> whole(d.size), made, kept;
+    std::vector<std::unique_ptr<Program>> q;
+    FILE* const in = fopen(disk_path.c_str(), "rb");
+    light_not_now = true;
+    if (in) program_cache_read(in, nullptr, p.key, {d}, q);
+    light_not_now = false;
+    const bool read = in && _fseeki64(in, d.at, SEEK_SET) == 0 && fread(whole.data(), 1, whole.size(), in) == whole.size();
+    if (in) fclose(in);
+    const auto as_bytes = [](const Program& a) {
+        std::vector<uint8_t> o;
+        put_head(o, a), put(o, a.variant), put(o, a.code_at), put(o, a.code_words);
+        for (const Stage& st : a.stages) {
+            put(o, st.nvn_stage), put(o, st.vk_stage), put(o, st.phis), put(o, st.calls), put(o, st.lane_free);
+            put(o, st.code_at), put(o, st.code_words), put(o, st.record_at), put(o, st.record_size), put_list(o, st.c1);
+            const size_t raw = o.size();
+            put_info(o, st.info);
+            info_without_pointers(o.data() + raw);
+        }
+        return o;
+    };
+    const bool same = read && identify && q.size() == 1 && as_bytes(*q[0]) == as_bytes(p) &&
+                      light_record(p.key, d, whole.data(), identify, made) && light->read(d.light - 1, kept) && made == kept;
+    for (auto& a : q)
+        for (Stage& st : a->stages)
+            if (st.module) stage_module_drop(st);
+    return same;
+}
+}   // namespace
+/// (a PC, once its preparation for the console is over) The file made of the finished program cache; left alone when it names every
+/// record of it already. False: there is none now, and the console reads its programs whole
+bool program_cache_light_make(const std::function<void(size_t, size_t)>& moved) {
+#ifdef __PROSPERO__
+    (void)moved;
+    return false;
+#else
+    disk_init();
+    uint8_t uuid[light_programs::kUuid];
+    const auto identify =
+        (PFN_vkGetShaderModuleCreateInfoIdentifierEXT)vkGetDeviceProcAddr(dev.device, "vkGetShaderModuleCreateInfoIdentifierEXT");
+    if (!disk_on || disk_zstd || !identifiers_kind(uuid) || !identify) {
+        logf("vk: programs without their code: not made: %s", !disk_on || disk_zstd ? "no program cache to make it of" : "the driver's modules have no identifiers");
+        return false;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const std::string path = light_path_of(disk_path);
+    const uint64_t stamp = program_cache_stamp();
+    const auto all = all_records();
+    if (all.empty()) return false;
+    {
+        light_programs::File have;
+        bool same = !have.open(path, stamp, uuid) && have.size() == all.size();
+        for (size_t i = 0; same && i < all.size(); i++) same = have.names(i, all[i].first, all[i].second.at);
+        if (same) {
+            logf("vk: programs without their code: %s has all %zu already", path.c_str(), all.size());
+            return true;
+        }
+    }
+    // (a record that is not one to have there keeps its number with an empty frame: a start reads that one whole)
+    const auto record = [&](FILE* in, size_t i, std::vector<uint8_t>& data, std::vector<uint8_t>& plain) {
+        const auto& [key, d] = all[i];
+        data.resize(d.size);
+        plain.clear();
+        return in && _fseeki64(in, d.at, SEEK_SET) == 0 && fread(data.data(), 1, d.size, in) == d.size &&
+               light_record(key, d, data.data(), identify, plain);
+    };
+    std::vector<uint8_t> dict;
+    {
+        FILE* const in = fopen(disk_path.c_str(), "rb");
+        std::vector<std::vector<uint8_t>> picked;
+        std::vector<uint8_t> data, plain;
+        constexpr size_t kPicked = 128;
+        for (size_t i = 0; i < std::min(kPicked, all.size()); i++)
+            if (record(in, i * all.size() / std::min(kPicked, all.size()), data, plain)) picked.push_back(plain);
+        if (in) fclose(in);
+        dict = light_programs::dictionary(picked);
+    }
+    ZSTD_CDict* const cdict = ZSTD_createCDict(dict.data(), dict.size(), 19);
+    std::vector<light_programs::Entry> index(all.size());
+    std::vector<std::vector<uint8_t>> frames(all.size());
+    std::atomic<size_t> next{0}, left_out{0};
+    std::atomic<uint64_t> plain_bytes{0};
+    constexpr size_t kRun = 64;
+    const auto worker = [&] {
+        FILE* const in = fopen(disk_path.c_str(), "rb");
+        ZSTD_CCtx* const ctx = ZSTD_createCCtx();
+        std::vector<uint8_t> data, plain;
+        for (size_t first; (first = next.fetch_add(kRun)) < all.size();) {
+            if (moved) moved(first, all.size());
+            for (size_t i = first; i < std::min(first + kRun, all.size()); i++) {
+                index[i].key = all[i].first, index[i].at = all[i].second.at;
+                if (record(in, i, data, plain)) frames[i] = light_programs::pack(ctx, cdict, plain);
+                if (frames[i].empty()) left_out++;
+                else index[i].plain = (uint32_t)plain.size(), plain_bytes += plain.size();
+            }
+        }
+        ZSTD_freeCCtx(ctx);
+        if (in) fclose(in);
+    };
+    std::vector<std::thread> threads;
+    for (unsigned i = 1; cdict && i < std::min(usable_cpus(), 16u); i++) threads.emplace_back(worker);
+    if (cdict) worker();
+    for (std::thread& t : threads) t.join();
+    ZSTD_freeCDict(cdict);
+    // (written, then read again as a start does)
+    bool ok = cdict && light_programs::write(path, stamp, uuid, dict, index, frames);
+    light_programs::File made;
+    ok = ok && !made.open(path, stamp, uuid) && made.size() == all.size();
+    std::vector<uint8_t> plain;
+    for (size_t i = 0; ok && i < all.size(); i++) ok = made.names(i, all[i].first, all[i].second.at) && (frames[i].empty() || made.read(i, plain));
+    if (!ok) remove(path.c_str());
+    uint64_t whole = 0;
+    for (const auto& [key, d] : all) whole += d.size;
+    logf("vk: programs without their code: %s: %s of %zu records, %llu MB with their code, %llu KB without, %llu KB packed (%zu left out) in %.1f s",
+         path.c_str(), ok ? "made" : "NOT made", all.size(), (unsigned long long)(whole >> 20), (unsigned long long)(plain_bytes.load() >> 10),
+         (unsigned long long)(made.bytes() >> 10), left_out.load(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    return ok;
+#endif
 }
 
 unsigned usable_cpus() {

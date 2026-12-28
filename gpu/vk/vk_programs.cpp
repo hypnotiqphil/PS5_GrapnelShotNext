@@ -280,7 +280,7 @@ void load_work(LoadJob& job) {
                 bool whole = recs.size() == 1;
                 if (!whole && learned != index_compute_variants.end())
                     whole = std::find(learned->second.begin(), learned->second.end(), p->variant) != learned->second.end();
-                bytes += (int64_t)(d.size - program_cache_code_in_record(p->code_at, p->code_words));   // (the record without its code)
+                bytes += program_cache_bytes(d) - (int64_t)program_cache_code_in_record(p->code_at, p->code_words);   // (the record without its code)
                 // (by its module's identifier where a run before learned it: the pipeline from the caches with no code read
                 // and no module made. The dispatch needs no module of a program whose pipeline is there; where no cache
                 // has the pipeline, the code is read as before)
@@ -307,7 +307,7 @@ void load_work(LoadJob& job) {
             }
         } else {
             program_cache_read(in, nullptr, key, recs, made);
-            for (const DiskRecord& d : recs) bytes += (int64_t)d.size;
+            for (const DiskRecord& d : recs) bytes += program_cache_bytes(d);
         }
         for (auto& p : made) {
             program_layout(*p);
@@ -333,7 +333,7 @@ void load_work(LoadJob& job) {
                         if (!pipe_note_at(notes_in, n.at, note.get())) { left++; continue; }
                         // (a key of another translator's: not a pipeline of this program's to wait for, so it keeps no modules)
                         if (!note_key_holds(*p, *note)) continue;
-                        bytes += (int64_t)sizeof(PipeNote);
+                        bytes += pipe_note_bytes(n.at);
                         // The draw may have arrived during the disk read.
                         if (!job.draw_waiting.load(std::memory_order_relaxed)) {
                             if (const VkPipeline pl = source.graphics(*p, *note)) census.load_pipes += pipeline_keep_ready(n.key, pl), built++;
@@ -654,6 +654,7 @@ void module_id_learned(uint64_t key, uint64_t variant, VkShaderModule module) {
     if (ids.add(key, variant, got.identifier, got.identifierSize)) ids_learned++;
 }
 void module_ids_on() {
+    program_cache_identifiers_on();   // (Grapnel Shot Next: the programs without their code, whether or not a compute module is learned)
 #ifdef __PROSPERO__   // (ps5, Grapnel: off unless RX_VK_MODULE_IDS=1: the console loads its programs before the title)
     if (getenv("RX_VK_MODULE_IDS") && atoi(getenv("RX_VK_MODULE_IDS")))
 #else   // (Grapnel Shot Next: a PC run making the console driver's cache, RX_VK_CONSOLE_PREPARE_RUN=1, builds as the console does)

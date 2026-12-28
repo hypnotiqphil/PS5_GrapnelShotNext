@@ -2192,6 +2192,11 @@ bool started_up() {
         say_phase("Saving the pipeline cache");
         pipeline_cache_save(true);
         program_cache_publish();   // (the next game folder begins from it: vk_progcache.cpp seed_path)
+        // (Grapnel Shot Next, for the console: its programs once more, without their code: light_programs.h)
+        if (const char* const cache_run = getenv("RX_VK_CONSOLE_PREPARE_RUN"); cache_run && !strcmp(cache_run, "1")) {
+            say_phase("Packing the programs");
+            program_cache_light_make([](size_t done, size_t total) { prepare_moved(3, done, total); });
+        }
         remove(skipped_path().c_str());
         if (prepare_left_workers() || driver_faults() > 0) {   // (exit() would unload a driver that may still hold workers)
             logf("vk: preparation: done; the run ends at once (%s)",

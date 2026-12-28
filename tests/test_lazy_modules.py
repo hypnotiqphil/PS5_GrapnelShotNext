@@ -8,7 +8,8 @@ was packed. And the tree before it packed the stages without ever putting the wr
 Checked: the section cut from the source on a stand-in driver that stops at a handle it did not make (lazy_modules_test.cpp), with
 the renderer's own zstd: nothing packed before the install, off with RX_VK_LAZY_MODULES=0 and on a PC, on with =1 and in a run that
 prepares the console's driver cache; and that the source calls the install once the driver's functions are loaded, the report, and
-gives the stages their modules through it. No game or GPU is needed.
+gives the stages their modules through it. And the stand-ins of programs read without their code (Grapnel Shot Next, light_programs.h):
+asked for by their identifiers, their code read only for a pipeline that the driver has to compile. No game or GPU is needed.
 """
 import argparse
 import os
@@ -57,12 +58,14 @@ def main():
     cache = (ROOT / "gpu/vk/vk_progcache.cpp").read_text(encoding="utf-8")
     check_source(cache)
     lazy = between(cache, "struct PackedSpirv {", "// ---- (ps5, lot 87) end of the lazy shader modules ----")
+    counts = between(cache, "light_programs::File* light = nullptr;", "std::string light_path_of(")
     grace = "constexpr std::chrono::seconds kPackedGrace{10};"
     need(lazy.count(grace) == 1, "the packings' grace is not where this check shortens it")
     zbic = ROOT / "third_party/zbic"
     with tempfile.TemporaryDirectory(prefix="lazy-modules-") as tmp:
         folder = Path(tmp).resolve()
         (folder / "lazy_modules.inc").write_text(lazy.replace(grace, grace.replace("{10}", "{1}")), encoding="utf-8")
+        (folder / "light_counts.inc").write_text(counts, encoding="utf-8")
         exe, zstd = folder / "lazy-modules.exe", folder / "zstd.o"
         subprocess.run([args.cxx, "-x", "c", "-O1", "-I" + str(zbic), "-c", str(zbic / "zstd.c"), "-o", str(zstd)], check=True, cwd=folder)
         subprocess.run([args.cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-D_CRT_SECURE_NO_WARNINGS",
@@ -72,7 +75,7 @@ def main():
         for mode, env in (("off", {}), ("off", {"RX_VK_LAZY_MODULES": "0"}), ("on", {"RX_VK_LAZY_MODULES": "1"}),
                           ("on", {"RX_VK_LAZY_MODULES": "1", "RX_VK_PACK_FLEX": "1"}), ("on", {"RX_VK_LAZY_MODULES": "1", "RX_VK_PACK_FLEX": "0"}),
                           ("on", {"RX_VK_CONSOLE_PREPARE_RUN": "1"}), ("off", {"RX_VK_CONSOLE_PREPARE_RUN": "1", "RX_VK_LAZY_MODULES": "0"})):
-            ran = subprocess.run([str(exe), mode], capture_output=True, text=True, timeout=60, env={**keep, **env})
+            ran = subprocess.run([str(exe), mode], capture_output=True, text=True, timeout=60, env={**keep, **env}, cwd=folder)
             need(ran.returncode == 0, "%s, %s: %s%s" % (mode, env, ran.stdout, ran.stderr))
             print("%s: %s" % (" ".join("%s=%s" % e for e in env.items()) or "nothing set", ran.stdout.strip()))
 

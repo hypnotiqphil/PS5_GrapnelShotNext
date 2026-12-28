@@ -29,6 +29,7 @@ using namespace mkwvk;
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <string>
 #include <vector>
 using std::size_t;
@@ -77,6 +78,7 @@ bool all_mode=true;
 bool compile_all(){return all_mode;}   // (the level read; the real completion reader is cut out above)
 void precompile_run(void(*progress)(size_t,size_t)){calls.push_back(2);progress(1,2);}
 void pipeline_cache_save(bool force){if(!force)std::exit(2);calls.push_back(3);}
+bool program_cache_light_make(const std::function<void(size_t,size_t)>&){calls.push_back(10);return true;}   // (only for the console: none here)
 void program_cache_publish(){calls.push_back(8);}   // (vk_progcache.cpp: the next game folder's start, after the save)
 std::string skipped_path(){return "sentinel";}
 void fsr4_prepare_shaders(){calls.push_back(7);}

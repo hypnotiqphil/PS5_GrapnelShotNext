@@ -701,6 +701,12 @@ Each line below is enforced by a game-free check under `tests/` ([run the checks
   (`quick_pipe.h`). On the PS5 a see-through draw is left out of the scene's new picture too, for targets of a kind that the
   game draws in every frame (`RX_VK_SCENE_AGAIN`, `scene_again.h`; `=0`: compiled there): four such compiles held the first
   picture of Zora's Fountain up for 4 s.
+- **On the PS5 the kept programs are read without their code** (`RX_VK_LIGHT_PROGRAMS`, `gpu/vk/light_programs.h`; `=0`:
+  whole). A small file beside the program cache, made by the PC's preparation, has everything of each program but its SPIR-V,
+  and what the driver knows its modules by (`VK_EXT_shader_module_identifier`): 13 MB for 7.9 GB, read whole at the start.
+  The driver's cache answers by those; the code is read only for a pipeline that no cache has. The console's disk gives a
+  title about 90 MB/s, and a save's first picture waited for a gigabyte of code that nobody looks at. The pipeline notes are
+  kept in memory for the same reason. `RX_VK_LIGHT_VERIFY=1` compares every program with its whole record.
 - **Mesh compute fallback pipelines** use a static vertex stride. Binding one invalidates dynamic strides, so the draw
   path drops both vertex-bind skip caches at that bind.
 

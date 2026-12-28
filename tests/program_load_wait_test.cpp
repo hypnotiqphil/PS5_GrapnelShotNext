@@ -46,6 +46,7 @@ bool pipe_note_at(FILE*, unsigned, PipeNote*) {
     while (hold_read.load()) std::this_thread::yield();
     return true;
 }
+int64_t pipe_note_bytes(unsigned) { return (int64_t)sizeof(PipeNote); }   // (none of them kept in memory here)
 std::vector<uint64_t> deferred_keys;
 void pipeline_defer(unsigned key) { deferred_keys.push_back(key); }
 bool pipeline_keep_ready(unsigned, VkPipeline) { return true; }

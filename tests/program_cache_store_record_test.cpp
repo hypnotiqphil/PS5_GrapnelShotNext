@@ -32,7 +32,7 @@
 #include "spirv_pack.h"
 
 namespace mkwvk {
-struct DiskRecord { int64_t at; size_t size; uint32_t kind; };
+struct DiskRecord { int64_t at; size_t size; uint32_t kind; uint32_t light = 0; };
 std::string test_cache_dir;
 std::string test_log;
 bool env_on(const char* name) {
@@ -50,7 +50,9 @@ void logf(const char* fmt, ...) {
     test_log += "\n";
 }
 uint64_t program_cache_stamp() { return 0x5354414d50303031ull; }   // (the test's own: test_program_cache_store_record.py STAMP)
+void light_open(const std::string&, uint64_t, std::vector<std::pair<uint64_t, DiskRecord>>&);
 #include "progcache_cut.inc"   // (the cut, in the test's folder: -I there)
+void light_open(const std::string&, uint64_t, std::vector<std::pair<uint64_t, DiskRecord>>&) {}   // (tests/test_light_programs.py)
 }   // namespace mkwvk
 
 int main(int argc, char** argv) {

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -16,7 +17,21 @@
 
 namespace mkwvk {
 
-struct DiskRecord { int64_t at; size_t size; uint32_t kind; };
+struct DiskRecord {
+    int64_t at;
+    size_t size;
+    uint32_t kind;
+    uint32_t light = 0;   // (Grapnel Shot Next: its number in the file of programs without their code, and 1; 0: not in it)
+};
+/// (Grapnel Shot Next) Programs without their code (light_programs.h): with the console's lazy modules, a driver whose modules have
+/// identifiers and the file beside the program cache, a kept program is read from there, 1 KB for 200: its stages' modules are
+/// stand-ins that name their code's place, read only for a pipeline that no cache has. RX_VK_LIGHT_PROGRAMS=0: whole, as before.
+/// _identifiers_on: the device has them (vk_main.cpp, by module_ids_on). _light_make: the file made from the finished program cache, on
+/// a PC, at the end of its preparation for the console (moved: how far it is); true when it is there and whole. _bytes: what a read
+/// of a record takes
+void program_cache_identifiers_on();
+bool program_cache_light_make(const std::function<void(size_t, size_t)>& moved = {});
+int64_t program_cache_bytes(const DiskRecord& d);
 /// (ps5, lot 87) Lazy shader modules (vk_progcache.cpp, after Longshot Oberon): the stages read from the program cache keep their
 /// SPIR-V packed, not a driver module (Stage::packed): on by default on the console, RX_VK_LAZY_MODULES=0 off. lazy_modules_install
 /// swaps the pipeline and module functions for the ones that make the real module for a build (vk_main.cpp, after load_device;

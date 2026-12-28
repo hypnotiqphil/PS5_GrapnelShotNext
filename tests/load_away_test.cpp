@@ -92,6 +92,7 @@ std::unique_ptr<Program> program_cache_read_light(FILE*, std::mutex*, uint64_t, 
 bool program_cache_variant(FILE*, uint64_t, const DiskRecord& d, uint64_t* v) { return *v = (uint64_t)d.at, true; }
 bool program_cache_complete_unshared(Program&, FILE*) { return true; }
 uint64_t program_cache_code_in_record(int64_t, uint64_t words) { return words * 4; }
+int64_t program_cache_bytes(const DiskRecord& d) { return (int64_t)d.size; }
 namespace module_ids {
 struct Id {
     uint32_t n = 0;
@@ -115,6 +116,7 @@ bool fallback_pipelines_ahead(Program& p) {
     return ahead++, true;
 }
 bool pipe_note_at(FILE*, int64_t, PipeNote*) { return true; }
+int64_t pipe_note_bytes(int64_t) { return 0; }
 bool note_key_holds(const Program&, const PipeNote&) { return true; }
 bool pipeline_keep_ready(uint64_t, VkPipeline) { return kept_ready++, true; }
 void pipeline_defer(uint64_t) { deferred++; }

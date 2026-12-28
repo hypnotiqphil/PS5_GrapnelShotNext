@@ -84,6 +84,18 @@ inline int read_record(FILE* f, uint8_t* out, size_t n, std::vector<uint8_t>& sc
     return unpack(scratch.data(), len, out, n) ? 1 : -1;
 }
 
+/// The packed record at `at` of a file read whole. 1: read; -1: a whole record that does not unpack; both set next to where the one
+/// after it is. 0: no whole record there (the end, or one cut short); -2: a length that no record has
+inline int record_in(const uint8_t* file, size_t size, size_t at, uint8_t* out, size_t n, size_t* next) {
+    uint32_t len = 0;
+    if (at > size || size - at < 4) return 0;
+    std::memcpy(&len, file + at, 4);
+    if (len > 2 * n + 4) return -2;
+    if (size - at - 4 < len) return 0;
+    *next = at + 4 + len;
+    return unpack(file + at + 4, len, out, n) ? 1 : -1;
+}
+
 /// A record added at f's place, in one write
 inline bool write_record(FILE* f, const uint8_t* rec, size_t n) {
     std::vector<uint8_t> body;
