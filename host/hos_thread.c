@@ -3330,6 +3330,7 @@ static int sched_nprev;
 static struct { int64_t n, max_ns, over5, over50, over1000; } sched_waits;
 extern unsigned long rx_ps5_presents;
 
+#include "posix/ps5_long_load.h"
 static void sched_report(int number, double period_s, int64_t process_d, int64_t process_all, int64_t uptime_ns) {
     static hos_posix_thread_info list[400];
     static SchedRow rows[400];
@@ -3436,6 +3437,21 @@ static void sched_report(int number, double period_s, int64_t process_d, int64_t
                which says in one line when it wrote it already for this stall */
             if (rx_ps5_vk_gpu_trail_dump) rx_ps5_vk_gpu_trail_dump("no frame for 20 s");
             still = 0;
+        }
+    }
+    {   /* (27/12/2026, posix/ps5_long_load.h) a loading that does not end, its pictures going on: the threads that make it are asked, one kind after the other */
+        static struct long_load watch;
+        int hos_posix_ask_where(const char *prefix);
+        int rx_control_frame_info(int64_t *presents, int64_t *draws, int *width, int *height);
+        int game_state(int *event, int *loading, int *child);
+        int64_t presents = 0, draws = 0;
+        int w, h, event = 0, loading = 0, child = 0;
+        if (rx_control_frame_info(&presents, &draws, &w, &h) &&
+            long_load(&watch, period_s, presents, draws, game_state(&event, &loading, &child))) {
+            static const char *const names[] = {"sead::MainThread", "SceneLowPriority", "BancModule", "BaseProcCreate", "PlacementMgr", "ARes Loading", "ParallelDecomp",
+                                                "Resource ", "tera::FileResource", "GeneralFormatAsync", "gmd::", "bake::"};
+            hos_ps5_trail("sched: %d s of pictures with next to nothing drawn: a loading that does not end? Its threads are asked where they are", LONG_LOAD_S);
+            for (unsigned i = 0; i < sizeof names / sizeof *names; i++) hos_posix_ask_where(names[i]), usleep(30000);
         }
     }
     hos_log("sched: timed waits of 10 ms (the report's thread: a futex, as every condition variable): %lld, the longest %.1f ms, late by "

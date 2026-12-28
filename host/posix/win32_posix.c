@@ -1966,7 +1966,7 @@ static void ps5_trail_signal(const char *what, int sig, const siginfo_t *si, con
 static void ps5_trail_exit(void) { hos_ps5_trail("exit: the process's exit handlers run (exit was called, or main returned)"); }
 static void on_quiet_signal(int sig, siginfo_t *si, void *uctx) {
     ps5_trail_signal(sig == SIGPIPE ? "a write to a closed pipe or socket (ignored from here on)" :
-                     sig == SIGUSR2 ? "no frame for 20 s: where this thread is (it goes on)" : "the process is ending", sig, si,
+                     sig == SIGUSR2 ? "asked after a standstill: where this thread is (it goes on)" : "the process is ending", sig, si,
                      (const ucontext_t *)uctx);
     if (sig == SIGUSR2) return;   /* (the watchdog's question: where the thread is; it goes on) */
     if (sig == SIGPIPE) {   /* (the write returns EPIPE instead of ending the game) */
