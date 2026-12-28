@@ -5335,8 +5335,15 @@ uint32_t shot_dimension(const char* text, uint32_t fallback) {
     }
     return value;
 }
-const uint32_t kShotW = shot_dimension(getenv("RX_VK_SHOT_W"), 1280),
-               kShotH = shot_dimension(getenv("RX_VK_SHOT_H"), 720);
+// (read at the first shot, not before main: the PS5's settings file is loaded there, and a size set in it never counted)
+struct ShotSize {
+    bool high;
+    operator uint32_t() const {
+        static const uint32_t w = shot_dimension(getenv("RX_VK_SHOT_W"), 1280), h = shot_dimension(getenv("RX_VK_SHOT_H"), 720);
+        return high ? h : w;
+    }
+};
+constexpr ShotSize kShotW{false}, kShotH{true};
 VkImage shot_image = VK_NULL_HANDLE;
 VkImageView shot_view = VK_NULL_HANDLE;   // (longshot: RX_VK_SHOT_MENU's menu draws through it)
 VkBuffer made_buf = VK_NULL_HANDLE;   // (RX_VK_SHOT_MADE: a made frame's readback)
@@ -5365,7 +5372,7 @@ bool shot_dimensions_ready() {
     }
     if (!valid) {
         logf("vk: screenshots disabled: RX_VK_SHOT_W/H must be positive decimal dimensions within the device limit "
-             "(%u) and the PNG/readback size limits (got %ux%u)", limit, kShotW, kShotH);
+             "(%u) and the PNG/readback size limits (got %ux%u)", limit, (uint32_t)kShotW, (uint32_t)kShotH);
         return false;
     }
     state = 1;
