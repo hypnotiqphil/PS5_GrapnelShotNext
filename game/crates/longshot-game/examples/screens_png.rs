@@ -80,7 +80,8 @@ fn start_menu(dir: &std::path::Path) {
         ("start_menu_name_done.png", View { page: Page::Name, typing: typing("Maximilian W", (4, 9), true), ..main.clone() }),
         ("start_menu_settings.png", View { page: Page::Settings, values: values(logic::SWITCH_2), east: true, ..main.clone() }),
         ("start_menu_settings_end.png", View { page: Page::Settings, setting: last, ..main.clone() }),
-        ("start_menu_settings_volume.png", View { page: Page::Settings, setting: 9, ..main.clone() }),
+        ("start_menu_settings_rate.png", View { page: Page::Settings, setting: 8, ..main.clone() }),
+        ("start_menu_settings_volume.png", View { page: Page::Settings, setting: 10, ..main.clone() }),
         ("start_menu_settings_middle.png", View { page: Page::Settings, setting: 4, ..main.clone() }),
         (
             "start_menu_wide_names.png",

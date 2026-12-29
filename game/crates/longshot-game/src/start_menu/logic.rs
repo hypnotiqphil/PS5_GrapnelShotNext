@@ -285,6 +285,14 @@ pub const ITEMS: &[Item] = &[
         "Lower runs smoother, higher looks sharper. 75 % is what the game starts with.",
     ),
     row(
+        "graphics",
+        "frame_rate_cap",
+        "Frame rate limit",
+        0,
+        Kind::Pick(&[(0, "60"), (2, "120")]),
+        "120 needs a 120 Hz TV: quiet places run above 60. A few scenes made for 60 can misbehave.",
+    ),
+    row(
         "fps-counter",
         "fps_counter",
         "Frame rate counter",
@@ -352,11 +360,11 @@ pub fn word(row: &Row, value: i64) -> String {
     }
 }
 
-/// The word the options menu has for a choice's value.
+/// The word the options menu has for a choice's value, which counts from the choice's first (the frame rate's from -2).
 fn declared(key: &str, value: i64) -> Option<&'static str> {
     let of = crate::registry::NATIVE_MODS.iter().flat_map(|m| m.manifest().settings.iter()).find(|d| d.key == key)?;
     match &of.kind {
-        api::settings::SettingKind::Choice { choices, .. } => choices.get(usize::try_from(value).ok()?).copied(),
+        api::settings::SettingKind::Choice { choices, .. } => choices.get(usize::try_from(value.checked_sub(of.native.first)?).ok()?).copied(),
         _ => None,
     }
 }
@@ -840,6 +848,11 @@ mod tests {
         assert_eq!((word(res, 2).as_str(), word(volume, 35).as_str()), ("75 %", "35 %"));
         assert_eq!(word(of(LAYOUT), 1), "Xbox / PC", "the options menu's word for a value not offered here");
         assert_eq!(word(res, 99), "Custom");
+        // (the options menu has more frame rates, counted from -2)
+        let cap = of("frame_rate_cap");
+        let words: Vec<String> = [0, 2, -2, -1, 1, 6, 14, 15, i64::MIN].iter().map(|v| word(cap, *v)).collect();
+        assert_eq!(words, ["60", "120", "45", "30", "90", "Uncapped", "180", "Custom", "Custom"]);
+        assert_eq!((stepped(cap, 0, 1), stepped(cap, 2, 1), stepped(cap, -2, 1), stepped(cap, 6, -1)), (2, 0, 0, 2));
     }
 
     #[test]
@@ -922,14 +935,15 @@ mod tests {
             let s = of.unwrap_or_else(|| panic!("{} is a setting of {}", r.key, r.of));
             let int = |k: &str| s.get(k).and_then(|v| v.as_integer().or_else(|| v.as_bool().map(i64::from)));
             assert_eq!(s["store"].as_str(), Some("options"), "{}: kept in the settings file", r.key);
-            assert_eq!(int("default").unwrap_or(0), r.default, "{}: its default", r.key);
-            assert!(s.get("first").is_none(), "{}: a choice's line is its place in the list", r.key);
+            // (a choice's line is its place in the list, counted from its first)
+            let first = int("first").unwrap_or(0);
+            assert_eq!(int("default").unwrap_or(0) + first, r.default, "{}: its default", r.key);
             match (s["type"].as_str().unwrap(), r.kind) {
                 ("toggle", Kind::Pick(of)) => assert_eq!(of.iter().map(|v| v.0).collect::<Vec<_>>(), [0, 1], "{}", r.key),
                 ("choice", Kind::Pick(of)) => {
                     let n = s["options"].as_array().unwrap().len();
                     for (v, w) in of {
-                        assert!(usize::try_from(*v).is_ok_and(|v| v < n), "{}: {w}", r.key);
+                        assert!(usize::try_from(*v - first).is_ok_and(|v| v < n), "{}: {w}", r.key);
                     }
                 }
                 ("slider", Kind::Range(lo, hi, by)) => {
