@@ -22,6 +22,7 @@ typedef struct Case {
     double sleepy;       /* the share of ticks the thread wakes 1 to 5 ms late for */
     int even;            /* the rule, or each picture handed over as it comes */
     double from;         /* when the game's first frame begins, ms */
+    double slow, by;     /* the share of pictures that take the chip longer, by a third of `by` ms up to all of it: the game's own frames go on as they were */
 } Case;
 
 typedef struct Out { int stood[8], pictures; double fps, wait_ms; struct screen_counts n; double period; int least; } Out;
@@ -48,6 +49,7 @@ static Out run(const Case *c, int frames) {
         if (c->even) screen_least(&s, least), p += screen_later(&s); \
         o.period = (double)p, o.least = least; \
         double w = (c->work + c->wide * about()) * 1e6; if (rnd() < c->hitch) w += 40e6; \
+        if (c->slow > 0 && rnd() < c->slow) w += c->by * (1 + 2 * rnd()) / 3 * 1e6; \
         const double chip = (c->busy > 0 ? c->busy + c->wide * about() : 2) * 1e6; \
         ready = game + (w > 1e6 ? w : 1e6); if (ready < last_ready + chip) ready = last_ready + chip; \
         last_ready = ready; ready_at[++made & 65535] = ready; \
@@ -112,7 +114,7 @@ static int bad;
 
 int main(void) {
     const double R = 1e9 / 119.88012;
-    const Case base = {"", R, 8341667, 16666667, 12, 1.2, 0, 0, 0.3, 0.05, 0, 0, 0};
+    const Case base = {"", R, 8341667, 16666667, 12, 1.2, 0, 0, 0.3, 0.05, 0, 0, 0, 0, 0};
     const struct { const char *name; double ppm, work, wide, busy, hitch, close, word, sleepy; } kinds[] = {
         {"60 on 119.88 Hz, quiet", 0, 12, 0.5, 0, 0, 0.3, 0.05, 0},
         {"60 on 119.88 Hz", 0, 12, 1.2, 0, 0, 0.3, 0.05, 0},
@@ -140,6 +142,25 @@ int main(void) {
         WANT(is.wait_ms < was.wait_ms + 6, "%.2f ms from ready to shown, %.2f before\n", is.wait_ms, was.wait_ms);
         WANT(share(&was, 2, 2) < share(&is, 2, 2) - 3, "no better than before\n");
     }
+    /* a picture late now and then moves those after it on, and each would wait for so much longer: the game's frames follow within a second or two,
+       so that a picture is not shown a frame and more after it was ready from then on (29/12/2026: 48 to 62 ms at 30 a second in the whole game) */
+    const struct { const char *name; int64_t cap; double work, slow, by; int least; } slows[] = {
+        {"60, one in 500 up to 14 ms late", 16666667, 12, 1 / 500.0, 14, 2}, {"60, one in 50 up to 14 ms late", 16666667, 12, 1 / 50.0, 14, 2},
+        {"60, one in 20 up to 9 ms late", 16666667, 12, 1 / 20.0, 9, 2},     {"40, one in 200 up to 22 ms late", 25000000, 14, 1 / 200.0, 22, 3},
+        {"30, one in 200 up to 30 ms late", 33333333, 14, 1 / 200.0, 30, 4}, {"30, one in 30 up to 30 ms late", 33333333, 14, 1 / 30.0, 30, 4},
+    };
+    for (unsigned i = 0; i < sizeof slows / sizeof slows[0]; i++) {
+        Case c = base;
+        c.name = slows[i].name, c.cap = slows[i].cap, c.work = slows[i].work, c.wide = 0.8, c.slow = slows[i].slow, c.by = slows[i].by;
+        c.even = 0; const Out was = run(&c, 40000); say(&c, &was);
+        c.even = 1; const Out is = run(&c, 40000); say(&c, &is);
+        const int often = c.slow * c.by > 0.5;         /* (one a second, nearly a frame late each: some are still waited for) */
+        const double most = R / 1e6 + 1.5 + 1 + (often ? 6 : 1);   /* (a refresh, what a picture needs before it, the spare aimed at, and what each late one brings for a while) */
+        WANT(is.wait_ms < most, "%.2f ms from ready to shown, %.2f before\n", is.wait_ms, was.wait_ms);
+        WANT(is.fps > was.fps * (often ? 0.985 : 0.995), "%.2f fps, %.2f before\n", is.fps, was.fps);
+        WANT(share(&is, 1, slows[i].least - 1) <= 0.05, "%.2f %% stood too short\n", share(&is, 1, slows[i].least - 1));
+        WANT(share(&is, slows[i].least, slows[i].least) > share(&was, slows[i].least, slows[i].least) + 3, "no better than before\n");
+    }
     /* a full place: the chip needs longer than the cap's frame. The rule takes nothing from the frame rate, and no picture flits by */
     for (int busy = 17; busy <= 24; busy++) {
         char name[64];
@@ -163,7 +184,7 @@ int main(void) {
         c.name = caps[i].name, c.refresh = caps[i].refresh, c.taken = caps[i].taken, c.cap = caps[i].cap, c.work = caps[i].work, c.wide = 0.8;
         c.even = 1; const Out is = run(&c, 20000); say(&c, &is);
         WANT(is.least == caps[i].least, "each for %d refreshes at the least\n", is.least);
-        WANT(is.period > caps[i].period * (1 - 25e-6) - 200 && is.period < caps[i].period + SCREEN_CATCH_NS + 200, "%.0f ns a frame\n", is.period);
+        WANT(is.period > caps[i].period * (1 - 25e-6) - 200 && is.period < caps[i].period * (1 + 1 / 16.0) + 200, "%.0f ns a frame\n", is.period);
         if (caps[i].least > 1) WANT(share(&is, 1, caps[i].least - 1) <= 0.05, "%.2f %% stood too short\n", share(&is, 1, caps[i].least - 1));
         /* (one refresh a picture: a picture that is late moves those after it a refresh on, and then none is, wherever the game began) */
         for (int from = 1; caps[i].least == 1 && caps[i].period > 2000000 && c.taken && from < 17; from += 3) {
