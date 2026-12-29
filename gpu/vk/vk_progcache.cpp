@@ -1523,17 +1523,17 @@ std::unique_ptr<Program> program_from_light(uint64_t key, const DiskRecord& d) {
             st.code_words = r.get<uint64_t>();
             st.code_at = d.at + (int64_t)r.get<uint64_t>();
             st.record_at = d.at, st.record_size = d.size;
-            auto far = std::make_shared<PackedSpirv>();
-            far->words = (size_t)st.code_words, far->key = key, far->far_at = st.code_at;
-            far->id_n = r.get<uint32_t>();
-            if (!r.has(sizeof far->id)) return false;
-            std::memcpy(far->id, r.p, sizeof far->id), r.p += sizeof far->id;
+            auto ps = std::make_shared<PackedSpirv>();
+            ps->words = (size_t)st.code_words, ps->key = key, ps->far_at = st.code_at;
+            ps->id_n = r.get<uint32_t>();
+            if (!r.has(sizeof ps->id)) return false;
+            std::memcpy(ps->id, r.p, sizeof ps->id), r.p += sizeof ps->id;
             st.phis = r.get<uint32_t>(), st.calls = r.get<uint32_t>(), st.lane_free = r.get<uint32_t>() != 0;
             r.list(st.c1);
             get_info(r, st.info);
-            if (r.bad || !st.code_words || !far->id_n || far->id_n > sizeof far->id || st.code_words * 4 > d.size) return false;
-            st.module = reinterpret_cast<VkShaderModule>((uintptr_t)far.get() | 1);
-            st.packed = std::move(far);
+            if (r.bad || !st.code_words || !ps->id_n || ps->id_n > sizeof ps->id || st.code_words * 4 > d.size) return false;
+            st.module = reinterpret_cast<VkShaderModule>((uintptr_t)ps.get() | 1);
+            st.packed = std::move(ps);
         }
         return answers_fit(*p, p->answers);
     }();
