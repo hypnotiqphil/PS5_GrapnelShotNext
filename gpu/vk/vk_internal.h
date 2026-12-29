@@ -804,6 +804,7 @@ bool swapchain_made_ready();   // (vk_replay.cpp: the same rule, factored: drain
 extern std::mutex present_image_mu;   // (vk_replay.cpp: one present at a time, direct or made; held over acquire and present)
 #if defined(__PROSPERO__)
 bool ps5_display_surface(const MkwVkDisplay* want, VkExtent2D* extent);   // (vk_ps5.cpp: dev.surface on the display)
+extern std::atomic<int> ps5_display_mhz;   // (vk_ps5.cpp: the refresh of the mode it chose, 0 before)
 size_t ps5_thread_stack_bytes();   // (vk_ps5.cpp: the calling thread's stack)
 /// (PS5) The threads that translate programs and build pipelines (vk_jobs.cpp's workers, vk_draw.cpp's prepare, predict and
 /// precompile pools), as std::thread's join and detach. A std::thread there gets the platform layer's 2 MiB (more asked of it

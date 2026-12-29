@@ -15,6 +15,7 @@
 #include "vk_internal.h"
 
 #include <pthread_np.h>
+#include <atomic>
 #include <cstdlib>
 #include <vector>
 
@@ -29,6 +30,8 @@ size_t ps5_thread_stack_bytes() {
     }
     return size;
 }
+
+std::atomic<int> ps5_display_mhz{0};
 
 bool ps5_display_surface(const MkwVkDisplay* want, VkExtent2D* extent) {
     if (want && want->version != MKWVK_DISPLAY_VERSION) {
@@ -60,10 +63,12 @@ bool ps5_display_surface(const MkwVkDisplay* want, VkExtent2D* extent) {
         logf("vk: the display %s has no modes (VkResult %d)", display.displayName ? display.displayName : "?", (int)r);
         return false;
     }
-    // the mode: the size asked for (0: the largest, the first), at the refresh asked for (0: 59.94 Hz, which every
-    // size has; 119.88 Hz needs the title's param.json to declare it, or the swapchain is refused)
+    // the mode: the size asked for (0: the largest, the first), at the refresh asked for (0: the highest listed). The driver
+    // sets the output to 119.88 Hz as it opens it, for a title whose param.json declares that and a TV that takes it, and
+    // lists that mode only then; the output stays so with the 59.94 Hz mode chosen too, which was a wrong name for it
+    // (HOOKSHOT_PS5_DISPLAY=<w>x<h>@60 does keep it at 59.94: host/posix/ps5_screen.c)
     const uint32_t want_w = want ? want->width : 0, want_h = want ? want->height : 0;
-    const uint32_t want_hz = want && want->refresh_mhz ? want->refresh_mhz : 59940;
+    const uint32_t want_hz = want && want->refresh_mhz ? want->refresh_mhz : 119880;
     const VkDisplayModePropertiesKHR* pick = nullptr;
     int best = -1;
     for (const auto& m : modes) {
@@ -92,6 +97,7 @@ bool ps5_display_surface(const MkwVkDisplay* want, VkExtent2D* extent) {
         return false;
     }
     *extent = si.imageExtent;
+    ps5_display_mhz.store((int)pick->parameters.refreshRate, std::memory_order_relaxed);
     logf("vk: the console's display (%s): %ux%u at %.3f Hz", display.displayName ? display.displayName : "VideoOut",
          extent->width, extent->height, pick->parameters.refreshRate / 1000.0);
     return true;

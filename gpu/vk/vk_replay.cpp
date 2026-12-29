@@ -8679,6 +8679,9 @@ void present_finish(VkResult res, bool on_presenter) {
 //   generation, the present waits for its slot on an even line after the copy's fence. The next hand-over waits for it as
 //   for a present that blocks: at most a period, the game never further ahead than before.
 int display_refresh_mhz();   // (vk_main.cpp: the window's display's refresh, mHz, 0 when not known)
+#ifdef __PROSPERO__
+extern "C" int hos_ps5_screen_holds(void);   // (host/posix/ps5_screen.c)
+#endif
 namespace {
 struct Presenter {
     std::mutex mu;
@@ -8737,6 +8740,11 @@ int64_t pace_clock() {
 /// (present_image reads framegen_on there too), and handed to the presenter with the frame: the presenter thread reads
 /// none of the settings it depends on (opts.framegen, which the settings' applier writes)
 int64_t pace_cap_period() {
+#ifdef __PROSPERO__
+    // (ps5: each picture's time is kept at the display itself, host/posix/ps5_screen.c. A present held here would come behind the next
+    // frame's work on the chip: the driver's flip waits for all that was handed to it before the present)
+    if (hos_ps5_screen_holds()) return 0;
+#endif
     const int cap = frame_rate_cap_now();
     if (cap <= 0 || framegen_on()) return 0;
     if (dev.swap_mode == VK_PRESENT_MODE_FIFO_KHR) {

@@ -2791,11 +2791,12 @@ int display_refresh_mhz() {
 #else
     const MkwVkWindow* w = (const MkwVkWindow*)main_window;
 #ifdef __PROSPERO__
-    // (ps5: the console's MkwVkDisplay is not a MkwVkWindow, as in auto_profile: its refresh is the one the host asked for,
-    // and 59.94 Hz when it asked for none, the mode vk_ps5.cpp then takes)
+    // (ps5: the console's MkwVkDisplay is not a MkwVkWindow, as in auto_profile: its refresh is the chosen mode's, and until
+    // there is one what the host asked for, 59.94 Hz when it asked for none)
     if (w && w->version == MKWVK_DISPLAY_VERSION) {
         const MkwVkDisplay* d = (const MkwVkDisplay*)main_window;
-        mhz = d->refresh_mhz ? (int)d->refresh_mhz : 59940;
+        const int chosen = ps5_display_mhz.load(std::memory_order_relaxed);
+        mhz = chosen ? chosen : d->refresh_mhz ? (int)d->refresh_mhz : 59940;
         w = nullptr;
     }
 #endif

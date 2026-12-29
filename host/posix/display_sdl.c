@@ -782,8 +782,8 @@ static void headless_renderer_start(void) {
 #ifdef __PROSPERO__
 /* (ps5) The console has no window system: with no SDL window (host/posix/hos_sdl_ps5.c), the renderer makes its surface on the
    TV itself, a VK_KHR_display plane over VideoOut (gpu/vk/vk_ps5.cpp, MkwVkDisplay). HOOKSHOT_PS5_DISPLAY=<w>x<h>[@<hz>]: the
-   mode (default: the largest the display offers, at 59.94 Hz; 3840x2160, 2560x1440 or 1920x1080, @120 for 119.88 Hz, which
-   param.json's high frame rate bit allows). The TV is always the window in front: the controllers and the Insert menu count
+   mode (default: the largest the display offers, at the highest refresh it takes, 119.88 Hz or 59.94, which param.json's high
+   frame rate bit allows; 3840x2160, 2560x1440 or 1920x1080, @60 for 59.94 Hz, @120 for 119.88). The TV is always the window in front: the controllers and the Insert menu count
    (nn_hid.c, vk_menu.cpp ask GetForegroundWindow). 1 when the renderer started on it */
 static int ps5_display_start(void) {
     static MkwVkDisplay display = {MKWVK_DISPLAY_VERSION, 0, 0, 0};
@@ -792,7 +792,7 @@ static int ps5_display_start(void) {
     if (e && sscanf(e, "%ux%u@%u", &w, &h, &hz) >= 2) display.width = w, display.height = h;
     if (hz) display.refresh_mhz = hz >= 100 ? 119880 : 59940;
     hos_log("display: the console's display (VK_KHR_display over VideoOut), %ux%u at %s", display.width, display.height,
-            display.refresh_mhz == 119880 ? "119.88 Hz" : "59.94 Hz");
+            display.refresh_mhz == 119880 ? "119.88 Hz" : display.refresh_mhz ? "59.94 Hz" : "the highest refresh it takes");
     if (!rx_start(&display)) return 0;
     hos_posix_window[0] = 1, hos_posix_window[1] = 3840, hos_posix_window[2] = 2160, hos_posix_window[3] = 1;
     return 1;

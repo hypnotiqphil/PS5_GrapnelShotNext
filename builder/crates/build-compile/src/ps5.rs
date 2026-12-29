@@ -49,7 +49,7 @@ pub const HOST_LEFT_OUT: [&str; 9] = [
 ];
 
 /// host/posix's files the console compiles: the Win32 calls on POSIX and SDL's display as on Linux, and the console's own.
-pub const POSIX_SOURCES: [&str; 26] = [
+pub const POSIX_SOURCES: [&str; 27] = [
     "win32_posix.c",
     "display_sdl.c",
     "linux_stubs.c",
@@ -76,6 +76,7 @@ pub const POSIX_SOURCES: [&str; 26] = [
     "ps5_remote.c",
     "ps5_steady_clock.c",
     "ps5_samples.c",
+    "ps5_screen.c",
 ];
 
 /// host/posix/ps5_gpu_submit.c's wraps: the driver's submits and suspend points, made by a thread of their own.
@@ -86,6 +87,9 @@ const RELOCK_WRAPS: [&str; 2] = ["_ZNSt3__15mutex4lockEv", "_ZNSt3__15mutex6unlo
 
 /// host/posix/ps5_steady_clock.c's wrap: std::chrono::steady_clock::now, by the time stamp counter and not by a system call.
 const CLOCK_WRAPS: [&str; 1] = ["_ZNSt3__16chrono12steady_clock3nowEv"];
+
+/// host/posix/ps5_screen.c's wraps: the driver's flips, each picture shown for as many refreshes as the next, and its question for 119.88 Hz.
+const SCREEN_WRAPS: [&str; 2] = ["sceVideoOutSubmitFlip", "sceVideoOutIsOutputSupported"];
 
 /// host/posix/ps5_compile_heap.c's wraps: the heap's allocations and its segments' return, the driver's compiles.
 const COMPILE_HEAP_WRAPS: [&str; 9] = [
@@ -602,6 +606,7 @@ fn link_steps(
     args.extend(GPU_SUBMIT_WRAPS.iter().map(|w| format!("--wrap={w}")));
     args.extend(RELOCK_WRAPS.iter().map(|w| format!("--wrap={w}")));
     args.extend(CLOCK_WRAPS.iter().map(|w| format!("--wrap={w}")));
+    args.extend(SCREEN_WRAPS.iter().map(|w| format!("--wrap={w}")));
     for n in ["mutex_init", "mutex_destroy", "cond_init", "cond_destroy", "rwlock_init", "rwlock_destroy"] {
         args.push(format!("--wrap=pthread_{n}"));
     }

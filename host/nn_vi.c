@@ -182,6 +182,13 @@ static int64_t present_period(int cap, int interval, int movie, int menu, int lo
     const int64_t period = 1000000000LL / cap * (cap < 60 ? 1 : interval);   /* (an interval kept from a movie) */
     return loading && period < sixtieth ? sixtieth : period;
 }
+/* (ps5: that period on the console's display, whose refreshes are not quite 1/60 or 1/120 s: a whole number of them, so that each picture is
+   shown for as many as the next: host/posix/ps5_screen.c) */
+#ifdef __PROSPERO__
+int64_t hos_ps5_screen_period(int64_t period);
+#else
+static int64_t hos_ps5_screen_period(int64_t period) { return period; }
+#endif
 /* (how far behind the schedule may run and still be made up by the frames after: a movie takes one picture an update, so
    a movie's late frames are followed by quick ones until the 60 a second are made up, four periods at most; a loop that
    waited a whole period after each late frame would lose those updates, and pictures with them (issue #73). 0 otherwise:
@@ -549,7 +556,7 @@ void hos_vi_native_presented(const int64_t phases[4]) {
     const ViPacing pacing = fps_refresh();   /* (this present keeps its own cap and screen state) */
     const int64_t tv1 = long_ns ? hos_now_ns() : 0;
     const int cap = pacing.cap, interval = __atomic_load_n(&present_interval, __ATOMIC_RELAXED);
-    const int64_t period = present_period(cap, interval, pacing.movie || pacing.title, pacing.menu_mhz, pacing.loading),
+    const int64_t period = hos_ps5_screen_period(present_period(cap, interval, pacing.movie || pacing.title, pacing.menu_mhz, pacing.loading)),
                   slack = present_slack(period, pacing.movie);
     /* (behind by more than a frame and the slack: the next one is paced from now, with no burst to catch up) */
     next_frame_at = next_frame_at && now - next_frame_at < period + slack ? next_frame_at + period : now + period;
