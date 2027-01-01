@@ -42,6 +42,7 @@ int32_t sceVideoOutGetFlipStatus(int32_t handle, uint64_t status[16]);
 int wsi_videoout_set_flip_rate(int rate) __attribute__((weak));   /* the driver's: 0 to 2, a flip shows for so many refreshes more */
 int hos_ps5_screen_holds(void);
 int64_t hos_ps5_screen_period(int64_t period);
+void hos_ps5_screen_made(int pictures);
 
 enum { STATUS_WORDS = 16, STATUS_SHOWN = 3, HIGH_FRAME_RATE = 15, LOOKS = 5 };
 #ifndef SCREEN_TURN_NS   /* (the test's are shorter) */
@@ -114,6 +115,8 @@ static void sum_up(char *line, size_t room, double seconds) {
              n->held ? (double)n->held_ns / n->held / 1e6 : 0, n->late, n->missed, n->forced, refused,
              n->spares ? (double)n->spare_ns / n->spares / 1e6 : 0, n->spares ? (double)n->least_spare / 1e6 : 0, (double)n->later_ns / 1e6,
              (double)s.close / 1e6, s.lag);
+    const size_t n_said = strlen(line);
+    if (screen_pictures(&s) > 1 && n_said < room) snprintf(line + n_said, room - n_said, "; frame generation: up to %d pictures a frame", screen_pictures(&s));
     memset(&s.n, 0, sizeof s.n);
     s.n.least_spare = INT64_MAX;
     refused = 0;
@@ -231,15 +234,26 @@ int32_t __wrap_sceVideoOutIsOutputSupported(int32_t handle, uint32_t mode, const
 /* 1: the pictures' times are kept here, so that nothing else is to hold them (gpu/vk/vk_replay.cpp's present pacer) */
 int hos_ps5_screen_holds(void) { return __atomic_load_n(&state, __ATOMIC_ACQUIRE) == 1; }
 
+/* frame generation hands a frame of the game's over, to be shown as so many pictures (gpu/vk/vk_framegen.cpp framegen_queue) */
+void hos_ps5_screen_made(int pictures) {
+    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 1) return;
+    const int64_t now = hos_now_ns();
+    pthread_mutex_lock(&lock);
+    screen_made(&s, pictures, now);
+    pthread_mutex_unlock(&lock);
+}
+
 /* the game's next frame (host/nn_vi.c, once a frame on its main thread): how long it is on this display, for one of `period` ns. A cap that
    is a whole number of refreshes becomes that, by the display's own clock, and a little longer while the pictures wait for nothing */
 int64_t hos_ps5_screen_period(int64_t period) {
     if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 1) return period;
     int least = 1, rate = 0;
+    const int64_t now = hos_now_ns();
     pthread_mutex_lock(&lock);
+    screen_made(&s, 0, now);
     if (way) period = screen_period(&s, period, &least);
-    if (way == 2 && wsi_videoout_set_flip_rate) rate = least > 3 ? 2 : least - 1;
     screen_least(&s, least);
+    if (way == 2 && wsi_videoout_set_flip_rate) rate = s.least > 3 ? 2 : s.least - 1;
     s.hold = way == 1, s.apart = 1 + rate;
     if (way) period += screen_later(&s);
     const int set = rate != rate_set;

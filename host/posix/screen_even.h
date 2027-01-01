@@ -10,6 +10,10 @@
    Here a picture stands for at least as many refreshes as the game's frame rate cap has to a frame (two at 60), and the next one, ready
    sooner, waits for its refresh. One that comes late is shown at the very next refresh, 8 ms later and not 17.
 
+   With frame generation on, a frame of the game's is shown as several pictures, and they share its refreshes: one each at 60 and twice
+   the pictures, two each at 30 and twice. (1/1/2027: each had the whole frame's, so that at 60 the display took 60 pictures a second, half
+   of them made ones, and the game stood at 30.)
+
    Refreshes are counted (ticks). A picture handed to the display shows at the next tick, or at the one after when it came too close
    before it: the display's own word (the number of the picture it shows) then says which. How close is too close, and how many ticks that
    word comes behind, are learned from it as the game runs. */
@@ -22,6 +26,7 @@
 enum { SCREEN_ROOM = 8, SCREEN_STOOD = 6, SCREEN_SPARES = 512, SCREEN_FEW = 32, SCREEN_USUAL = 8 };
 #define SCREEN_CLOSE_NS 1500000ll    /* handed over so close before a tick, a picture may miss it: taken for so much at first */
 #define SCREEN_TARGET_NS 1000000ll   /* the pictures' smallest spare that the game's frames are moved to, over that */
+#define SCREEN_MADE_NS 250000000ll   /* how many pictures a game's frame is shown as: the most of so long and of as long before */
 
 /* a picture the driver flips: sceVideoOutSubmitFlip's arguments, and when it came */
 struct screen_flip {
@@ -41,7 +46,10 @@ struct screen_counts {
 struct screen_even {
     int64_t refresh;            /* ns from a tick to the next, 0 not known: then nothing is held */
     int64_t tick, tick_at;      /* the last tick, and when it was */
-    int least;                  /* the refreshes a picture is to stand for at the least */
+    int frame;                  /* the refreshes the game's frame has at its cap, 1 to 4 */
+    int made[2];                /* the most pictures that one was shown as: in the SCREEN_MADE_NS before, and since made_at (0: none told) */
+    int64_t made_at;
+    int least;                  /* the refreshes a picture is to stand for at the least: its share of the frame's */
     int hold;                   /* 1: held here until then. 0: given as it comes */
     int64_t period;             /* the game's frame at its cap when that is a whole number of refreshes, else 0: its pictures come as they come */
     int apart;                  /* the refreshes the display itself leaves between two (1; its own flip rate's) */
@@ -67,7 +75,7 @@ struct screen_even {
 
 static inline void screen_start(struct screen_even *s, int64_t refresh, int64_t now) {
     memset(s, 0, sizeof *s);
-    s->refresh = refresh, s->tick_at = now, s->least = s->hold = s->apart = 1, s->close = SCREEN_CLOSE_NS;
+    s->refresh = refresh, s->tick_at = now, s->frame = s->least = s->hold = s->apart = 1, s->close = SCREEN_CLOSE_NS;
     s->n.least_spare = s->spare[0] = s->spare[1] = INT64_MAX;
 }
 
@@ -187,15 +195,24 @@ static inline void screen_shown(struct screen_even *s, int64_t argument, int las
     }
 }
 
+/* how many pictures a frame of the game's is shown as, the most of late: 1, or what frame generation makes of it */
+static inline int screen_pictures(const struct screen_even *s) {
+    const int most = s->made[0] > s->made[1] ? s->made[0] : s->made[1];
+    return most > 1 ? most : 1;
+}
+
 /* a frame's period on this display: a whole number of refreshes where the cap is within 0.6 % of one, less 20 millionths, so that the
-   game never falls behind the display however well its refresh is known (screen_later holds it back); else the period as it is. `least`:
-   the refreshes a picture then stands for at the least */
+   game never falls behind the display however well its refresh is known (screen_later holds it back); else the period as it is. With frame
+   generation 20 millionths more: its pictures have a timeline of their own, smoothed over many of the game's frames, which is not to be
+   moved about, and a game a little faster than the display would leave them waiting for longer and longer. So one of them stands for a
+   refresh more every few minutes. `least`: the refreshes the frame then has */
 static inline int64_t screen_period(struct screen_even *s, int64_t period, int *least) {
     *least = 1, s->period = 0;
     if (!s->refresh || period <= 0) return period;
     const int64_t whole = (period + s->refresh / 2) / s->refresh, line = whole * s->refresh, off = line > period ? line - period : period - line;
     if (whole >= 1 && off * 1000 <= period * 6) {
         *least = whole > 4 ? 4 : (int)whole;
+        if (screen_pictures(s) > 1) return line + line / 50000;
         return s->period = line - line / 50000;
     }
     const int64_t under = period / s->refresh;   /* (45 at 119.88 Hz: 2.66 refreshes, each for 2 at the least) */
@@ -220,11 +237,25 @@ static inline int64_t screen_later(struct screen_even *s) {
     return later;
 }
 
-/* the pictures stand for at least so many refreshes from now on */
-static inline void screen_least(struct screen_even *s, int least) {
+/* a picture's share of its frame's refreshes, one at the least */
+static inline void screen_share(struct screen_even *s) {
+    const int share = s->frame / screen_pictures(s), least = share > 1 ? share : 1;
     if (least == s->least) return;
     s->least = least;
     screen_forget(s);
+}
+
+/* the game's frames have at least so many refreshes from now on */
+static inline void screen_least(struct screen_even *s, int least) { s->frame = least, screen_share(s); }
+
+/* a frame of the game's is on its way as so many pictures. 0: nothing told, the time alone goes on (frame generation is off again) */
+static inline void screen_made(struct screen_even *s, int pictures, int64_t now) {
+    if (now - s->made_at >= SCREEN_MADE_NS) {
+        s->made[0] = now - s->made_at < 2 * SCREEN_MADE_NS ? s->made[1] : 0;
+        s->made[1] = 0, s->made_at = now;
+    }
+    if (pictures > s->made[1]) s->made[1] = pictures;
+    screen_share(s);
 }
 
 /* ---- the display's refresh, from the times at which the waits for it end ---- */

@@ -107,14 +107,18 @@ static void until(int64_t at) {
     while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, NULL) == EINTR) {}
 }
 static int64_t made, frame_at;
+static int pictures = 1;   /* (frame generation: a frame of the game's is shown as so many) */
 static void play(double seconds, int64_t cap, double wide_ms) {
     const int64_t end = hos_now_ns() + (int64_t)(seconds * 1e9);
     if (frame_at < hos_now_ns() - 100000000) frame_at = hos_now_ns();
     while (frame_at < end) {
         const int64_t p = hos_ps5_screen_period(cap);
-        until(frame_at + 6000000 + (int64_t)((rnd() + rnd() + rnd() - 1.5) * wide_ms * 1e6));
-        made++;
-        if (__wrap_sceVideoOutSubmitFlip(7, (int)(made % 4), 1, made)) abort();
+        if (pictures > 1) hos_ps5_screen_made(pictures);
+        for (int i = 0; i < pictures; i++) {
+            until(frame_at + 6000000 + i * p / pictures + (int64_t)((rnd() + rnd() + rnd() - 1.5) * wide_ms * 1e6));
+            made++;
+            if (__wrap_sceVideoOutSubmitFlip(7, (int)(made % 4), 1, made)) abort();
+        }
         frame_at += p;
         for (;;) {   /* (four images: a frame waits until the display has one to give back) */
             pthread_mutex_lock(&tv);
@@ -180,6 +184,21 @@ int main(int argc, char **argv) {
             play(1.0, 16666667, 3), counts(n), play(2.0, 16666667, 3), counts(n);
             WANT(quick || part(n, 2) > 95, "60 again: two %.1f %%", part(n, 2));
             printf("caps: 30 four refreshes %.1f %%, 120 one %.1f %%, 60 two %.1f %%\n", four, one, part(n, 2));
+        } else if (!strcmp(c, "made")) {   /* frame generation on and off again: its pictures share the frame's refreshes */
+            double got[3], each[3];
+            const struct { int pictures; int64_t cap; int stands; double rate; } t[3] = {{2, 16666667, 1, 119.88}, {2, 33333333, 2, 59.94}, {1, 16666667, 2, 59.94}};
+            for (int i = 0; i < 3; i++) {
+                pictures = t[i].pictures;
+                play(1.0, t[i].cap, 0.5), counts(n);
+                const int64_t from = made, at = hos_now_ns();
+                play(2.0, t[i].cap, 0.5), counts(n);
+                got[i] = (double)(made - from) / ((double)(hos_now_ns() - at) / 1e9), each[i] = part(n, t[i].stands);
+                WANT(quick || got[i] > t[i].rate * 0.97, "%d: %.1f pictures a second", i, got[i]);
+                WANT(quick || each[i] > (t[i].stands == 1 ? 80 : 95), "%d: %.1f %% stood for %d", i, each[i], t[i].stands);
+            }
+            WANT(told("frame generation: up to 2 pictures a frame") >= 1, "not in the log");
+            printf("made: 60 and twice %.1f pictures a second, one refresh each %.1f %%; 30 and twice %.1f, two %.1f %%; off again %.1f, two %.1f %%\n",
+                   got[0], each[0], got[1], each[1], got[2], each[2]);
         } else if (!strcmp(c, "turns")) {
             for (int i = 0; i < 3; i++) play(0.7, 16666667, 6);
             WANT(told("each as it comes") >= 1 && told("the system's flip rate, for 2") >= 1 && told("held until their refresh, for 2") >= 1, "not all three ways");

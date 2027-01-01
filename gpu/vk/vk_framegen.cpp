@@ -75,6 +75,10 @@
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
 
+#ifdef __PROSPERO__
+extern "C" void hos_ps5_screen_made(int pictures);   // (host/posix/ps5_screen.c)
+#endif
+
 namespace mkwvk {
 int display_refresh_mhz();   // (vk_main.cpp: the window's display, mHz; outside the unnamed namespace, where it is defined)
 int64_t gpu_time_ns();       // (vk_replay.cpp: the GPU's time in the timed recordings so far)
@@ -2459,6 +2463,10 @@ bool framegen_record(VkCommandBuffer cmd, VkImageView src, uint32_t sw, uint32_t
 
 void framegen_queue(uint64_t value) {
     if (!fg.recorded) return;
+#ifdef __PROSPERO__
+    // (ps5: each picture's time is kept at the display, host/posix/ps5_screen.c: the game's frame comes as so many of them, which share it)
+    hos_ps5_screen_made(fg.recorded->shown >= 0 ? fg.recorded->shown : fg.recorded->made + 1);
+#endif
     std::lock_guard lk(fg.mu);
     fg.jobs.push_back({fg.recorded, fg.recorded_at, value, now_ns()});
     fg.recorded = nullptr;
