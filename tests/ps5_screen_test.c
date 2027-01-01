@@ -25,6 +25,7 @@ typedef struct Case {
     double slow, by;     /* the share of pictures that take the chip longer, by a third of `by` ms up to all of it: the game's own frames go on as they were */
     int parts;           /* frame generation: the pictures a frame of the game's is shown as (0, 1: none made) */
     int from_frame, to_frame;   /* (that from this frame on and until that one; 0, 0: all the time) */
+    int stalls;                 /* (and its pictures 100 ms late once in so many frames, until the 2,000 pictures before the last) */
 } Case;
 
 typedef struct Out { int stood[8], pictures; double fps, wait_ms, last_wait_ms; struct screen_counts n; double period, games; int least; } Out;
@@ -66,8 +67,10 @@ static Out run(const Case *c, int frames) {
         o.period = (double)p, o.least = c->even ? s.least : least; \
         if (parts > 1) { \
             apart = (double)p / parts, due = game + (c->work + 3 * c->wide) * 1e6 - apart; \
+            if (c->stalls && games % c->stalls == 0 && made < frames - 3000) last_ready = due + 100e6; \
             MADE(); \
-            game = game + p > ready - 14e6 ? game + p : ready - 14e6; \
+            /* (the game goes on meanwhile, two frames ahead at the most; the pictures come a refresh apart until they are where they were) */ \
+            game = game + p > ready - 2 * p ? game + p : ready - 2 * p; \
             break; \
         } \
         double w = (c->work + c->wide * about()) * 1e6; if (rnd() < c->hitch) w += 40e6; \
@@ -139,7 +142,7 @@ static int bad;
 
 int main(void) {
     const double R = 1e9 / 119.88012;
-    const Case base = {"", R, 8341667, 16666667, 12, 1.2, 0, 0, 0.3, 0.05, 0, 0, 0, 0, 0, 0, 0, 0};
+    const Case base = {"", R, 8341667, 16666667, 12, 1.2, 0, 0, 0.3, 0.05, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     const struct { const char *name; double ppm, work, wide, busy, hitch, close, word, sleepy; } kinds[] = {
         {"60 on 119.88 Hz, quiet", 0, 12, 0.5, 0, 0, 0.3, 0.05, 0},
         {"60 on 119.88 Hz", 0, 12, 1.2, 0, 0, 0.3, 0.05, 0},
@@ -241,6 +244,19 @@ int main(void) {
             if (made[i].stands) WANT(share(&is, made[i].stands, made[i].stands) > 99.5, "begun %d ms on: %.2f %% stood for %d\n", from, share(&is, made[i].stands, made[i].stands), made[i].stands);
             WANT(is.wait_ms < made[i].refresh / 1e6 * 2.5 && is.last_wait_ms < made[i].refresh / 1e6 * 4.5, "begun %d ms on: %.2f ms from ready to shown, %.2f at the end\n", from, is.wait_ms, is.last_wait_ms);
         }
+    }
+    /* and when they come late now and then: a refresh apart then, faster than they are shown, so that they would wait in a row from then on, 58 ms each
+       (1/1/2027, the whole game at 30 and twice). A second later none waits for longer than in a run without that */
+    for (unsigned i = 0; i < sizeof made / sizeof made[0]; i++) {
+        Case c = base;
+        char name[80];
+        snprintf(name, sizeof name, "%s, late", made[i].name);
+        c.name = name, c.refresh = made[i].refresh / (1 + made[i].ppm / 1e6), c.taken = made[i].taken, c.cap = made[i].cap, c.wide = 0.8, c.parts = made[i].parts, c.stalls = 500, c.even = 1;
+        const Out is = run(&c, 60000);
+        say(&c, &is);
+        WANT(is.last_wait_ms < made[i].refresh / 1e6 + 4, "%.2f ms from ready to shown at the end, %.2f on the whole\n", is.last_wait_ms, is.wait_ms);
+        WANT(is.fps > made[i].fps * 0.98, "%.2f pictures a second\n", is.fps);
+        if (made[i].stands) WANT(share(&is, made[i].stands, made[i].stands) > 97, "%.2f %% stood for %d\n", share(&is, made[i].stands, made[i].stands), made[i].stands);
     }
     {   /* switched on while the game runs, and off again: two refreshes for each picture, one, two */
         Case c = base;

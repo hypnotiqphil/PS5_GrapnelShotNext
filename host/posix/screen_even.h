@@ -12,7 +12,9 @@
 
    With frame generation on, a frame of the game's is shown as several pictures, and they share its refreshes: one each at 60 and twice
    the pictures, two each at 30 and twice. (1/1/2027: each had the whole frame's, so that at 60 the display took 60 pictures a second, half
-   of them made ones, and the game stood at 30.)
+   of them made ones, and the game stood at 30.) They come as fast as the display takes them when they are behind, faster than two refreshes
+   each: then they would wait here in a row, each as long as the one before it, and nothing would ever end that. So once all of them have a
+   refresh and more to spare, one in four stands for one refresh less until they have not.
 
    Refreshes are counted (ticks). A picture handed to the display shows at the next tick, or at the one after when it came too close
    before it: the display's own word (the number of the picture it shows) then says which. How close is too close, and how many ticks that
@@ -51,6 +53,7 @@ struct screen_even {
     int64_t made_at;
     int least;                  /* the refreshes a picture is to stand for at the least: its share of the frame's */
     int hold;                   /* 1: held here until then. 0: given as it comes */
+    int sooner, whole;          /* 1: the next picture comes a refresh sooner than that; the pictures given since one did */
     int64_t period;             /* the game's frame at its cap when that is a whole number of refreshes, else 0: its pictures come as they come */
     int apart;                  /* the refreshes the display itself leaves between two (1; its own flip rate's) */
     struct screen_flip queue[SCREEN_ROOM];   /* pictures ready and held, the oldest first */
@@ -98,7 +101,30 @@ static inline int64_t screen_tick_at(const struct screen_even *s, int64_t now) {
 
 /* whether a picture given now stands clear of the one before it */
 static inline int screen_may(const struct screen_even *s, int64_t now) {
-    return !s->refresh || !s->hold || !s->given || s->least <= 1 || screen_tick_at(s, now) + 1 - s->shows >= s->least;
+    return !s->refresh || !s->hold || !s->given || s->least <= 1 || screen_tick_at(s, now) + 1 - s->shows >= s->least - s->sooner;
+}
+
+/* how many pictures a frame of the game's is shown as, the most of late: 1, or what frame generation makes of it */
+static inline int screen_pictures(const struct screen_even *s) {
+    const int most = s->made[0] > s->made[1] ? s->made[0] : s->made[1];
+    return most > 1 ? most : 1;
+}
+
+/* how much longer than it needs to every picture of late waited for its refresh, or how much longer they usually wait than a refresh more
+   than that, which is room enough for one that comes late (one that is later still leaves the picture before it for longer, and is not
+   waited for by all). 0 and less: none does */
+static inline int64_t screen_over(const struct screen_even *s) {
+    if (!s->refresh || s->least <= 1 || s->spares < SCREEN_FEW) return 0;
+    const int64_t over = (s->spare[0] < s->spare[1] ? s->spare[0] : s->spare[1]) - s->close - SCREEN_TARGET_NS;
+    const int64_t usual = s->steady < SCREEN_USUAL ? 0 : s->usual - s->refresh - s->close - SCREEN_TARGET_NS;
+    return over > usual ? over : usual;
+}
+
+/* the spares known, as if the pictures had come so much later already */
+static inline void screen_spend(struct screen_even *s, int64_t ns) {
+    if (s->spare[0] != INT64_MAX) s->spare[0] -= ns;
+    if (s->spare[1] != INT64_MAX) s->spare[1] -= ns;
+    s->usual -= ns;
 }
 
 /* a picture has gone to the display at `now` */
@@ -109,9 +135,16 @@ static inline void screen_given(struct screen_even *s, int64_t argument, int64_t
     s->alone = !s->given || s->named;
     s->to_go = after > next ? to_go + (after - next) * s->refresh : to_go;
     if (s->given) screen_moved(s, s->shows + s->least, after > next ? after : next);
+    if (s->sooner && s->given && (after > next ? after : next) < s->shows + s->least) screen_spend(s, s->refresh), s->whole = 0;
+    /* (frame generation's pictures in a row, with time to spare: nothing else ends that, screen_later leaves the game's frames alone then) */
+    s->sooner = s->whole++ >= 3 && s->hold && screen_pictures(s) > 1 && screen_over(s) >= s->refresh;
     s->asked = s->shows = after > next ? after : next;
     s->given = argument, s->named = 0;
     if (s->to_go < s->close) s->n.unsure++;
+    if (s->least <= 1 && screen_pictures(s) > 1) {   /* (none held here: how long they wait at the display) */
+        s->n.spares++, s->n.spare_ns += s->to_go;
+        if (s->to_go < s->n.least_spare) s->n.least_spare = s->to_go;
+    }
 }
 
 /* a picture is ready: 1 when it is the display's at once, 0 when it is held here. -1: no room (the caller gives the held ones first) */
@@ -195,12 +228,6 @@ static inline void screen_shown(struct screen_even *s, int64_t argument, int las
     }
 }
 
-/* how many pictures a frame of the game's is shown as, the most of late: 1, or what frame generation makes of it */
-static inline int screen_pictures(const struct screen_even *s) {
-    const int most = s->made[0] > s->made[1] ? s->made[0] : s->made[1];
-    return most > 1 ? most : 1;
-}
-
 /* a frame's period on this display: a whole number of refreshes where the cap is within 0.6 % of one, less 20 millionths, so that the
    game never falls behind the display however well its refresh is known (screen_later holds it back); else the period as it is. With frame
    generation 20 millionths more: its pictures have a timeline of their own, smoothed over many of the game's frames, which is not to be
@@ -220,19 +247,12 @@ static inline int64_t screen_period(struct screen_even *s, int64_t period, int *
     return period;
 }
 
-/* how much longer the game's next frame is to be: every picture of late waited for its refresh for longer than it needs to, or they
-   usually wait for a refresh more than that, which is room enough for one that comes late (one that is later still leaves the picture
-   before it for longer, and is not waited for by all). The spares known are as if the pictures had come so much later already */
+/* how much longer the game's next frame is to be: a part of what the pictures wait for longer than they need to */
 static inline int64_t screen_later(struct screen_even *s) {
-    if (!s->refresh || !s->period || s->least <= 1 || s->spares < SCREEN_FEW) return 0;
-    int64_t over = (s->spare[0] < s->spare[1] ? s->spare[0] : s->spare[1]) - s->close - SCREEN_TARGET_NS;
-    const int64_t usual = s->steady < SCREEN_USUAL ? 0 : s->usual - s->refresh - s->close - SCREEN_TARGET_NS;
-    if (over < usual) over = usual;
+    const int64_t over = s->period ? screen_over(s) : 0;
     if (over < 16) return 0;
     const int64_t later = over / 8 < s->period / 16 ? over / 8 : s->period / 16;   /* (a sixteenth of a frame at the most: nothing to see) */
-    if (s->spare[0] != INT64_MAX) s->spare[0] -= later;
-    if (s->spare[1] != INT64_MAX) s->spare[1] -= later;
-    s->usual -= later;
+    screen_spend(s, later);
     s->n.laters++, s->n.later_ns += later;
     return later;
 }
