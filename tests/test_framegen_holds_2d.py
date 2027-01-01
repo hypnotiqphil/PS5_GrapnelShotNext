@@ -129,6 +129,9 @@ struct SceneDepth {
 struct TemporalState {
     std::mutex mu;
     Camera cam;
+    std::atomic<uint64_t> cam_taken{0};
+    std::atomic<const Texture*> cam_depth{nullptr};
+    void cam_over() { cam.valid = false, cam_taken.store(0, std::memory_order_relaxed); }
     Camera world_cam;
     SceneDepth reshade_depth;
     std::atomic<uint32_t> out_w{0}, out_h{0};
@@ -140,6 +143,7 @@ struct TemporalState {
     std::atomic<uint64_t> pre_scene_frame{0};
     uint64_t status_passed = 0;
     std::vector<int> skins;
+    void drop_skins() { skins.clear(); }
 };
 static TemporalState g_ts;
 static TemporalState& st() { return g_ts; }
@@ -184,7 +188,7 @@ namespace reshade { static std::atomic<bool> depth_requested{false}; }
 
 static float g_cam_ubo[0x230 / 4]{};
 static bool g_cam_ubo_ok = false;
-namespace record_ahead { enum Kind : unsigned char { Search = 0, Exact = 1 }; }
+namespace record_ahead { enum Kind : unsigned char { Search = 0, Exact = 1, Glance = 2 }; }
 static bool memory_read_as_submitted(uint64_t addr, void* dst, size_t n, int = 0) {
     if (!addr || !g_cam_ubo_ok || n > sizeof g_cam_ubo) return false;
     std::memcpy(dst, g_cam_ubo, n);
@@ -841,7 +845,10 @@ def main():
     draw_src = (vk / "vk_draw.cpp").read_text(encoding="utf-8")
 
     # Temporal + FSR3 + dlss_fg_holds cuts
+    temporal_h = (vk / "vk_temporal.h").read_text(encoding="utf-8")
     temporal_parts = [
+        block(temporal_h, "inline uint64_t camera_word("),
+        block(temporal_h, "inline bool camera_taken("),
         block(temporal_src, "bool temporal_scene_size("),
         block(temporal_src, "bool temporal_scene_format("),
         block(temporal_src, "bool temporal_colour_pair("),

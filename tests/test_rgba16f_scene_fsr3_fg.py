@@ -27,6 +27,10 @@ def main():
     fi = (a.source/'gpu/vk/vk_fsr3fi.cpp').read_text(encoding='utf-8')
     camera = block(inputs, 'struct Camera {')+';'
     helpers = '\n'.join(block(inputs, sig) for sig in ['bool wanted()', 'void note_scene_draw('])
+    # (ps5, Grapnel Shot Next: the word that says "this frame's camera is taken", vk_temporal.h)
+    temporal = (a.source/'gpu/vk/vk_temporal.h').read_text(encoding='utf-8')
+    word = temporal[temporal.index('inline uint64_t camera_word('):]
+    camera += '\n'+word[:word.index('\n}\n')+3]
     for signature in ['bool scene_format(', 'bool colour_pair(']:
         if signature in inputs:
             helpers = block(inputs, signature)+'\n'+helpers
@@ -93,6 +97,7 @@ void color_cases(){
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <atomic>
 #include <initializer_list>
 #include <cmath>
 #include <limits>
@@ -110,23 +115,32 @@ bool fsr3_wanted(){return false;}
 namespace fsr3fi {unsigned frames_wanted(){return fg;}}
 uint64_t texture_frame_no(){return frame;}
 uint64_t texture_destroy_generation(){return 1;}
-namespace record_ahead {enum Kind:int {Search,Exact};}
+namespace record_ahead {enum Kind:int {Search,Exact,Glance};}
+int reads=0;float seen_w=1280,seen_h=720;
 bool memory_read_as_submitted(uint64_t,float* c,size_t n,int=0){
- memset(c,0,n);c[0x120/4]=1280;c[0x124/4]=720;c[0xa8/4]=-1;return true;
+ reads++;memset(c,0,n);c[0x120/4]=seen_w;c[0x124/4]=seen_h;c[0xa8/4]=-1;return true;
 }
 template<class...T>void logf(T...){}
 /* CAMERA */
-struct State{std::mutex mu;Camera cam;} state;
+struct State{std::mutex mu;Camera cam;std::atomic<uint64_t> cam_taken{0};} state;
 State& st(){return state;}
 /* HELPERS */
 /* COLOR */
 int main(int argc,char**){
  enabled=argc>1;Texture depth;
  for(int t=0;t<2;++t)for(unsigned wanted:{0u,1u})for(int format:{122,VK_FORMAT_R16G16B16A16_SFLOAT,44}){
-  tone=t;fg=wanted;state.cam={};Texture source;source.format=format;
+  tone=t;fg=wanted;state.cam={};state.cam_taken=0;Texture source;source.format=format;
   note_scene_draw(&source,1280,720,&depth,1,0x230);
   assert(state.cam.valid==(wanted && (format==122 || (format==97 && tone))));
  }
+ // (the frame's camera is there: no draw as large reads it again; a larger one does, and so does the next frame's first, and one after the camera was used)
+ tone=true;fg=1;state.cam={};state.cam_taken=0;reads=0;Texture scene;scene.format=122;
+ for(int i=0;i<5;i++)note_scene_draw(&scene,1280,720,&depth,1,0x230);
+ assert(reads==1 && state.cam.valid && state.cam.width==1280);
+ seen_w=640,seen_h=360;note_scene_draw(&scene,640,360,&depth,1,0x230);assert(reads==1 && state.cam.width==1280);
+ seen_w=2560,seen_h=1440;note_scene_draw(&scene,2560,1440,&depth,1,0x230);assert(reads==2 && state.cam.width==2560);
+ frame++;seen_w=1280,seen_h=720;note_scene_draw(&scene,1280,720,&depth,1,0x230);assert(reads==3 && state.cam.width==1280 && state.cam.frame==frame);
+ state.cam.valid=false;state.cam_taken=0;note_scene_draw(&scene,1280,720,&depth,1,0x230);assert(reads==4 && state.cam.valid);
  /* PAIR_CASES */
  color_cases();
 }

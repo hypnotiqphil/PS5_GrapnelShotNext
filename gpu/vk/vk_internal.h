@@ -516,6 +516,7 @@ void memory_stamp_gpu(uint64_t guest, uint64_t size);   // (a GPU write: memory_
 void memory_protect_gpu(uint64_t guest, uint64_t size);  // (RX_VK_PROTECT_BARE=1: pages a shader writes through a table pointer)
 /// (vk_replay.cpp) guest memory as the stream's place sees it: as submitted, the stream's uniform updates before it over it
 bool ub_read(uint64_t addr, void* dst, uint64_t n);
+uint64_t ub_stamp(uint64_t addr, uint64_t n);   // (the same number later: the same bytes there; 0: read them again)
 /// (hookshot, ps5, 2026-11-15) The bytes an upload reads a texture's storage into (vk_texture.cpp's scratch: a whole 16 MB
 /// level where the texture shadow has a page of it). On the console a buffer of 1 MB or more is a block of direct memory of its
 /// own (hos_ps5_block), given back when the vector lets it go: from the host heap, each was a 32 MB block mapped for one

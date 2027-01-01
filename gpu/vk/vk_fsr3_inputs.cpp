@@ -62,6 +62,7 @@ struct Camera {
 struct State {
     std::mutex mu;
     Camera cam;               // (this frame's, since the last prepare)
+    std::atomic<uint64_t> cam_taken{0};   // (camera_word of it)
     Image color, depth, motion;
     VkDescriptorSetLayout set = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
@@ -239,10 +240,12 @@ bool colour_pair(VkFormat input, VkFormat output) {
 void note_scene_draw(const Texture* color0, uint32_t width, uint32_t height, Texture* depth, uint64_t camera,
                      uint64_t camera_size) {
     if (!color0 || !depth || !camera || camera_size < 0x230 || width < 640 || height < 360) return;
-    if (!scene_format(color0->format) || !wanted()) return;
     State& s = st();
-    std::lock_guard lk(s.mu);
     const uint64_t now = texture_frame_no();
+    // (ps5, Grapnel Shot Next: the frame's camera is there from a scene as large, as it is for all its draws but the first: the same answer as under the lock)
+    if (camera_taken(s.cam_taken, now, (uint64_t)width * height)) return;
+    if (!scene_format(color0->format) || !wanted()) return;
+    std::lock_guard lk(s.mu);
     if (s.cam.valid && s.cam.frame == now && (uint64_t)width * height <= (uint64_t)s.cam.width * s.cam.height)
         return;   // (the largest one of the frame wins)
     float c[0x230 / 4];
@@ -258,6 +261,7 @@ void note_scene_draw(const Texture* color0, uint32_t width, uint32_t height, Tex
     k.jitter[0] = -c[0x78 / 4], k.jitter[1] = -c[0x88 / 4];
     k.width = width, k.height = height, k.depth = depth, k.depth_gen = texture_destroy_generation(), k.frame = now;
     k.valid = true;
+    s.cam_taken.store(camera_word(now, (uint64_t)width * height), std::memory_order_relaxed);
 }
 
 bool is_scene(const Texture* in) {
@@ -273,6 +277,7 @@ bool prepare(VkCommandBuffer cmd, Texture* in, VkImageView in_view, Frame& out) 
     free_dead();
     const Camera cam = s.cam;
     s.cam.valid = false;   // (each frame's own camera)
+    s.cam_taken.store(0, std::memory_order_relaxed);
     if (!in || !in_view) return fail("no input view");
     if (!scene_format(in->format)) return fail("unexpected scene colour format");
     const uint64_t now = texture_frame_no();

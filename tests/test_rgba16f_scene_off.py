@@ -46,7 +46,7 @@ struct VkWriteDescriptorSet {
 struct Texture { int format=122; uint32_t width=1000,height=600; };
 struct Camera { bool valid=true; uint64_t frame=10; uint32_t width=1000,height=600; };
 struct State {
- std::mutex mu; Camera cam;
+ std::mutex mu; Camera cam; void cam_over() { cam.valid = false; }
  int stretch_rgba=0,stretch_rgba_set=0,stretch_rgba_layout=0;
  int out=11,out_layout=12,linear=13;
  int mako[2]={41,42}, mako_layout[2]={51,52};

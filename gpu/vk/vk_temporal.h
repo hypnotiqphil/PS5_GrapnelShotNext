@@ -5,6 +5,7 @@
 // (NVIDIA DLSS: vk_dlss.cpp; AMD FSR 4: vk_fsr4.cpp) only turns those inputs into the picture.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <vector>
@@ -40,6 +41,17 @@ bool temporal_wanted();       // (temporal_mode() != GAME)
 /// the motion at the gameplay upscale's dispatch for that interpolation (actor motion in it), leaving the picture to the
 /// network. Its inputs are then as good as with an engine drawing
 bool temporal_fg_inputs();
+/// (ps5, Grapnel Shot Next) Whether the skinned draws' own motion is taken, for an engine or for frame generation (temporal_wanted or temporal_fg_inputs).
+/// Every draw into the scene asks: answered once a frame, so a row changed in the menu counts from the next one on
+bool temporal_actors_on();
+
+/// (ps5, Grapnel Shot Next) "This frame's camera is taken, from a scene of so many pixels", in one word that each draw reads without the lock: the frame's low 32
+/// bits over the pixels; 0: not taken. Every draw into the scene, 3,000 a frame, asked under two locks with frame generation on, and the first alone has anything to give
+inline uint64_t camera_word(uint64_t frame, uint64_t pixels) { return frame << 32 | (uint32_t)pixels; }
+inline bool camera_taken(const std::atomic<uint64_t>& word, uint64_t frame, uint64_t pixels) {
+    const uint64_t v = word.load(std::memory_order_acquire);
+    return v && (uint32_t)(v >> 32) == (uint32_t)frame && pixels <= (uint32_t)v;
+}
 /// The Upscaler row's Off or MAKO Scaler (upscaler_rows.h OFF, MAKO) with no engine running over it for this run
 /// (temporal_mode() is GAME): the spatial choices. temporal_upscale then leaves the game's network out too and scales its input
 /// to its output from the one frame: with Off a plain linear filter, with MAKO its shader. No depth, motion or jitter

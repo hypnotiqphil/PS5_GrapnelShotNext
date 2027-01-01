@@ -44,13 +44,21 @@ struct Placed {
 /// game uses for them) took its neighbour's. Nearest first alone fails the other way: two copies 0.6 apart that both move
 /// 0.35 have the first one's new place nearest the second's old one, and nearest first swaps them where draw order (0.35
 /// each, against 0.25 and 0.95) was right
-inline std::vector<int> pair_by_place(const std::vector<Placed>& now, const std::vector<Placed>& then, float reach) {
+/// `room`: the lists it works in, the answer one of them, for a caller that asks for many models a frame (actor_poses.h)
+struct PairRoom {
     struct Candidate {
         double d;     // (squared)
         bool other;   // (not the same n-th: on a tie at one place, the same n-th pairs first)
         int i, j;
     };
     std::vector<Candidate> candidates;
+    std::vector<int> pairs, by_order;
+    std::vector<char> taken, used;
+};
+inline const std::vector<int>& pair_by_place(const std::vector<Placed>& now, const std::vector<Placed>& then, float reach, PairRoom& room) {
+    using Candidate = PairRoom::Candidate;
+    std::vector<Candidate>& candidates = room.candidates;
+    candidates.clear();
     const double r2 = (double)reach * (double)reach;
     for (int i = 0; i < (int)now.size(); i++)
         for (int j = 0; j < (int)then.size(); j++) {
@@ -64,8 +72,9 @@ inline std::vector<int> pair_by_place(const std::vector<Placed>& now, const std:
     std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
         return a.d != b.d ? a.d < b.d : a.other != b.other ? !a.other : a.i != b.i ? a.i < b.i : a.j < b.j;
     });
-    std::vector<int> pairs(now.size(), -1);
-    std::vector<char> taken(then.size(), 0);
+    std::vector<int>& pairs = room.pairs;
+    std::vector<char>& taken = room.taken;
+    pairs.assign(now.size(), -1), taken.assign(then.size(), 0);
     const auto distance = [&](int i, int j) {
         double d = 0.0;
         for (int c = 0; c < 3; c++) {
@@ -80,8 +89,9 @@ inline std::vector<int> pair_by_place(const std::vector<Placed>& now, const std:
         if (pairs[c.i] < 0 && !taken[c.j])
             pairs[c.i] = c.j, taken[c.j] = 1, nearest_n++, nearest_total += distance(c.i, c.j);
     // (by draw order: kept when it is no worse, as above. A copy without a same n-th then is left unpaired by it)
-    std::vector<int> by_order(now.size(), -1);
-    std::vector<char> used(then.size(), 0);
+    std::vector<int>& by_order = room.by_order;
+    std::vector<char>& used = room.used;
+    by_order.assign(now.size(), -1), used.assign(then.size(), 0);
     int order_n = 0;
     double order_total = 0.0;
     for (int i = 0; i < (int)now.size(); i++) {
@@ -94,6 +104,10 @@ inline std::vector<int> pair_by_place(const std::vector<Placed>& now, const std:
     }
     if (order_n > nearest_n || (order_n == nearest_n && order_total <= nearest_total + 1e-6)) return by_order;
     return pairs;
+}
+inline std::vector<int> pair_by_place(const std::vector<Placed>& now, const std::vector<Placed>& then, float reach) {
+    PairRoom room;
+    return pair_by_place(now, then, reach, room);
 }
 
 /// (longshot) Where a skinned draw is, to tell copies of one model apart: its origin plus the mean of its bones'

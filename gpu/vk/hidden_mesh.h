@@ -47,6 +47,7 @@ struct Frame {
     uint64_t frame = ~0ull;
     uint64_t scene = 0;          // (the scene's depth target in this frame, as the caller took it; 0: not yet)
     Mesh mesh[kSlots];
+    uint64_t taken[kSlots / 64]{};   // (a bit for each place taken: where a search begins at an empty one there is nothing to find)
     uint32_t meshes = 0;         // (places taken)
     uint32_t over = 0;           // (draws of meshes the table had no room for: those are not followed)
     uint32_t depth_draws = 0;    // (the depth draws counted)
@@ -102,8 +103,13 @@ public:
     }
     /// Some mesh is followed in this frame or the one before: only then is a draw that is no skinned one looked up
     bool active() const { return now.meshes || before.meshes; }
-    /// The buffer is a followed mesh's, in this frame or the one before
-    bool followed(uint64_t key) const { return find(now, key) || find(before, key); }
+    /// The buffer is a followed mesh's, in this frame or the one before. (ps5, Grapnel Shot Next) Asked by every draw, 3,000 a frame, and hardly any is:
+    /// the bits say so for most, without the two tables of 10 KB
+    bool followed(uint64_t key) const {
+        const uint32_t at = slot(key);
+        if (!((now.taken[at / 64] | before.taken[at / 64]) >> (at % 64) & 1)) return false;
+        return find(now, key) || find(before, key);
+    }
 
     /// A draw of now's frame, counted. `rule`: leaving out is on. `is_scene(target)`: whether a depth target is the scene's
     /// in this frame (asked at the frame's first skinned depth draw). True: the draw is to be left out
@@ -173,7 +179,7 @@ private:
             if (m.key) continue;
             if (now.meshes >= kSlots * 3 / 4) break;   // (kept a quarter empty: a search ends)
             const Mesh* was = find(before, key);
-            now.meshes++;
+            now.meshes++, now.taken[at / 64] |= 1ull << (at % 64);
             m.key = key;
             m.seen = was && (was->seen || was->colour);
             m.bare = was && was->depth && !was->colour ? was->bare + 1 : 0;

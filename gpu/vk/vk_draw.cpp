@@ -11856,9 +11856,9 @@ static void dlss_trace_draw(const NvnState& s, const Program& p, const DrawArgs&
 /// motion only after hidden_depth_draw: a draw left out there has no motion to draw again
 static void skin_check(const NvnState& s, const Program& p, const DrawArgs& d, const Targets& at, SkinnedDraw& k) {
     k = SkinnedDraw{};
-    if (d.mesh || !d.indexed || d.indirect || d.instances != 1 || !at.n || !at.color[0] || !at.depth ||
-        !temporal_scene_size(at.width, at.height) || !temporal_scene_format(at.color_format[0]) || s.nvattr < 7 ||
-        (!temporal_wanted() && !temporal_fg_inputs()))   // (longshot: and for frame generation's inputs alone)
+    if (d.mesh || !d.indexed || d.indirect || d.instances != 1 || s.nvattr < 7 || !at.n || !at.color[0] || !at.depth ||
+        !temporal_actors_on() ||   // (longshot: and for frame generation's inputs alone)
+        !temporal_scene_size(at.width, at.height) || !temporal_scene_format(at.color_format[0]))
         return;
     const auto attr = [&](int i) { return *reinterpret_cast<const nvn_va_st*>(&s.vattr[i]); };
     const nvn_va_st pos = attr(0);
@@ -12000,6 +12000,9 @@ static bool hidden_depth_draw(const Program& p, const NvnState& s, const DrawArg
     HiddenMeshes& h = *hidden_meshes_one;
     const uint64_t frame = texture_frame_no();
     if (h.t.now.frame != frame) hidden_meshes_log(h, h.t.begin(frame), mode);
+    // (ps5, Grapnel Shot Next: nearly every draw is of no followed mesh, and its vertex buffer alone says so: the rule's answer to it is no,
+    // and it counts none of them)
+    if (!skinned && (d.mesh || !h.t.followed(s.vbuf[0].address))) return false;
     hidden_mesh::Draw x;
     // (the mesh: vertex stream 0, where the draw reads a vertex from it. A mesh-shader draw, or one with no vertex input
     // from stream 0, keeps the buffer the draw before bound: its colour is not that mesh's)

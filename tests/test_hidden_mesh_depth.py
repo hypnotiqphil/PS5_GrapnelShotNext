@@ -85,7 +85,28 @@ static std::vector<Draws> link(bool colour, bool query = false, bool stencil = f
     return v;
 }
 
+// (followed() asks the bits of the places taken first: never a no for a mesh that is in one of the two tables, and never a yes for one that is not)
+static void quick_answer() {
+    auto t = std::make_unique<Tracker>();
+    uint64_t x = 88172645463325252ull;
+    const auto next = [&] { return x ^= x << 13, x ^= x >> 7, x ^= x << 17; };
+    uint64_t yes = 0;
+    for (uint64_t frame = 1; frame < 400; frame++) {
+        t->begin(frame + frame / 50);   // (a frame skipped now and then: nothing is known of the one before)
+        const uint64_t meshes = next() % 230;   // (past what the table takes, at times)
+        for (uint64_t i = 0; i < meshes; i++) t->depth(0x100000000ull + next() % 400 * 0x40, 1, false, false, true);
+        for (uint64_t k = 0; k < 420; k++) {
+            const uint64_t key = 0x100000000ull + k * 0x40;
+            const bool there = Tracker::find(t->now, key) || Tracker::find(t->before, key);
+            CHECK(t->followed(key) == there);
+            yes += there;
+        }
+    }
+    CHECK(yes > 10000);
+}
+
 int main() {
+    quick_answer();
     CHECK(kHiddenAfter == 3);
     {   // (Link visible: nothing left out; the camera in him: drawn for kHiddenAfter frames, then all 30 left out a frame;
         //  out again: the frame his colour comes back still has them left out, and is counted; the next ones none)

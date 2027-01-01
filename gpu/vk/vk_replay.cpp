@@ -2050,6 +2050,16 @@ bool ub_read(uint64_t addr, void* dst, uint64_t n) {
     }
     return true;
 }
+/// (ps5, Grapnel Shot Next) A number for what ub_read gives for [addr, addr + n) at this place of the stream: the same number later is the same bytes, with
+/// no look at them (as ub_word_hit knows its words: the submission, the pages as they were last captured, no update over them). 0: an update lies over them,
+/// and each draw has to read them for itself
+uint64_t ub_stamp(uint64_t addr, uint64_t n) {
+    const size_t lim = ub_limit ? std::min(ub_limit, ub_updates.size()) : 0;
+    if (!ub_gap_holds(addr, n, 0, lim) && !ub_try_gap(0, lim, addr, n)) return 0;
+    uint64_t h = rec_value_now;
+    for (uint64_t at = addr; at < addr + n; at = (at | 4095) + 1) h = (h ^ memory_page_stamp(at)) * 0x9e3779b97f4a7c15ull, h ^= h >> 29;
+    return h | 1;
+}
 
 namespace {
 

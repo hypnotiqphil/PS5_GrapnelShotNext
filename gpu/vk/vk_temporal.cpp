@@ -67,6 +67,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "actor_poses.h"
 #include "dlss_actor.h"
 #include "longshot_env.h"
 #include "dlss_checks.h"
@@ -266,6 +267,9 @@ struct State {
     bool rgba_last = false; // A scene format or input encoding change discards temporal history.
     VkFormat history_input = VK_FORMAT_UNDEFINED;
     Camera cam;               // (this frame's, since the last upscale)
+    std::atomic<uint64_t> cam_taken{0};   // (camera_word of it: cam_over, and where cam is set)
+    std::atomic<const Texture*> cam_depth{nullptr};   // (its depth target, while it is taken)
+    void cam_over() { cam.valid = false, cam_taken.store(0, std::memory_order_relaxed); }   // (each frame's own camera)
     SceneDepth reshade_depth; // The upscale consumes the camera before the post-processing pass can use its depth.
     // (longshot) the frame's scene camera for the mods' world layer (temporal_world_scene), the largest of the frame as cam:
     // the world layer draws on the picture after the upscale wrote it, and every upscaler takes cam as it draws (valid
@@ -307,30 +311,19 @@ struct State {
     float fg_last_jitter[2]{};
     uint64_t fg_last_frame = 0;
     bool fg_told = false;
-    // (actor motion: the skinned draws into the scene since the last upscale; the poses the engine last drew, by draw: the
-    // frame before's, where they were copied to in one of the two pose buffers (each frame's poses go to the other one))
-    struct Skin {
-        SkinnedDraw k;
-        uint64_t key = 0;
-        uint32_t nbones = 0;
-        // (its pose as the draw saw it, read at the draw with ub_read: at this byte of pose_bytes, the origin (12 bytes, then
-        // 4 of padding), then the nbones bones. kNoPose: not read, and the pose is copied from the game's memory at the upscale
-        // as before)
-        static constexpr uint32_t kNoPose = UINT32_MAX;
-        uint32_t pose = kNoPose;
-    };
-    std::vector<Skin> skins;
-    // (the poses of skins read at their draws, one after another: one buffer kept from frame to frame, its room reused, in
-    // place of an allocation of up to 13 KB a draw. Emptied when the first of a frame's skins is noted)
-    std::vector<uint8_t> pose_bytes;
-    std::chrono::steady_clock::time_point poses_time{};   // (when poses (the frame before's, for the next) were taken)
-    struct Pose {
-        uint32_t at = 0, nbones = 0;   // (bytes into its buffer: the origin, then the bones from at + 16)
-        uint64_t frame = 0;
-        bool placed = false;           // (read at the draw: its place is known here, and the next frame pairs by place)
-        float place[3]{};              // (dlss_actor::place_of)
-    };
-    std::unordered_map<uint64_t, Pose> poses;
+    // (actor motion: the skinned draws into the scene since the last upscale, and those the engine last drew with their poses, the frame before's:
+    // actor_poses.h knows which is which. Each frame's poses go to the other one of the two pose buffers)
+    actor_poses::Frame actors[2];
+    int actors_at = 0;                     // (this frame's)
+    std::vector<SkinnedDraw> skins;        // (by this frame's draws: what there is to draw again)
+    uint64_t skins_frame = 0;              // (the frame its first is of)
+    actor_poses::Pairs pairs;
+    std::vector<dlss_actor::Push> actor_pushes;   // (the lists of actor_motion: their room stays from frame to frame)
+    std::vector<uint32_t> actor_counts;
+    std::vector<VkBufferCopy> actor_copies;
+    alignas(64) float palette[actor_poses::kBones * 12]{};   // (one as it is read)
+    void drop_skins() { skins.clear(), actors[actors_at].clear(); }
+    std::chrono::steady_clock::time_point poses_time{};   // (when the frame before's poses were taken)
     std::unordered_map<uint64_t, uint32_t> model_bones;   // (by model: the bones its vertices use, 0 when unreadable)
     struct PoseBuffer {
         VkBuffer buffer = VK_NULL_HANDLE;
@@ -354,6 +347,11 @@ struct State {
     // upscale instead (not read at the draw, or RX_VK_DLSS_ACTOR_LIVE=1))
     uint64_t poses_read = 0, poses_copied = 0;
     int64_t actor_ns = 0;       // (the CPU's time in it, since the last status line)
+    void actor_spent(int64_t ns) { actor_ns += ns, fg_ns += ns; }
+    uint64_t actor_noted = 0, actor_palettes = 0;   // (the skinned draws into the scene, and the palettes read for them)
+    // (frame generation's line: its frames since the last one, and what the counters above were then)
+    uint64_t fg_frames = 0, fg_noted = 0, fg_palettes = 0, fg_drawn = 0;
+    int64_t fg_ns = 0;
     uint64_t status_draws = 0, status_frames = 0;   // (actor_draws and _frames at the last status line: temporal_status)
     uint64_t status_drawn = 0, status_passed = 0;   // (since the last status line: frames an engine drew, and frames a network
                                                     // of the upscale's shape ran without it (its scene not this frame's))
@@ -741,6 +739,12 @@ uint64_t device_address(const BufferRef& r) {
     return base ? base + r.offset : 0;
 }
 
+/// Each pose copied from the game's memory by the GPU at the upscale, as it once was, not read at its draw (for an A/B)
+bool actors_live() {
+    static const bool live = env_switch("RX_VK_DLSS_ACTOR_LIVE") == 1;
+    return live;
+}
+
 constexpr uint64_t kPoseBytes = 4 << 20;   // (a pose buffer: 280 bones of 48 bytes are 13 KB a draw, 300 of them)
 
 /// The skinned draws into the scene (cam's depth) with a pose of the frame before (the engine's last), drawn into the motion
@@ -755,13 +759,14 @@ int actor_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, ui
     struct Timed {
         State& s;
         std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
-        ~Timed() { s.actor_ns += (std::chrono::steady_clock::now() - t0).count(); }
+        ~Timed() { s.actor_spent((std::chrono::steady_clock::now() - t0).count()); }
     } timed{s};
-    std::vector<State::Skin> skins = std::move(s.skins);
-    s.skins.clear();
-    std::unordered_map<uint64_t, State::Pose> old = std::move(s.poses);
-    s.poses.clear();
-    if (skins.empty() || !make_actor_pipeline()) return 0;
+    actor_poses::Frame &mine_f = s.actors[s.actors_at], &then_f = s.actors[s.actors_at ^ 1];
+    struct Turn {   // (however this ends, this frame's draws are the next one's frame before, those whose poses were kept below, and the frame before's go)
+        State& s;
+        ~Turn() { s.actors_at ^= 1, s.drop_skins(); }
+    } turn{s};
+    if (mine_f.draws.empty() || !make_actor_pipeline()) return 0;
     for (auto& b : s.pose_buffers)
         if (!b.buffer) {
             if (!create_device_buffer(kPoseBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
@@ -769,24 +774,20 @@ int actor_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, ui
                 return b = {}, 0;
             b.address = device_address({b.buffer, 0, kPoseBytes, 0});
         }
-    const uint64_t now = texture_frame_no();
+    mine_f.frame = texture_frame_no();
     const State::PoseBuffer& here = s.pose_buffers[s.pose_at];
     const State::PoseBuffer& there = s.pose_buffers[s.pose_at ^ 1];
     // (the dlss_actor_tolerance setting, RX_VK_DLSS_ACTOR_TOL: 0 Auto, 64; else the steps plus one)
     static const uint32_t tolerance =
         settings_start().dlss_actor_tolerance > 0 ? (uint32_t)(settings_start().dlss_actor_tolerance - 1) : 64u;
-    std::vector<ActorPush> draws;
-    std::vector<uint32_t> counts;
-    // (the poses read at the draws go through a host-visible stage, copied into the pose buffer in one go after the loop: the
-    // GPU's order as the copies from the game's memory had it, and no write into a buffer a frame in flight still reads)
+    std::vector<ActorPush>& draws = s.actor_pushes;
+    std::vector<uint32_t>& counts = s.actor_counts;
+    // (the poses read at the draws are in a host-visible stage, where temporal_note_skinned_draw put them, and are copied into the pose buffer in one
+    // go after the loop: the GPU's order as the copies from the game's memory had it, and no write into a buffer a frame in flight still reads)
     State::Upload& stage = s.pose_stages[s.pose_stage_at];
     s.pose_stage_at = (s.pose_stage_at + 1) % (int)(sizeof s.pose_stages / sizeof s.pose_stages[0]);
-    const bool any_read =
-        std::any_of(skins.begin(), skins.end(), [](const State::Skin& k) { return k.pose != State::Skin::kNoPose; });
-    if (any_read && !stage.buffer &&
-        !create_buffer_cached(kPoseBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, stage.buffer, stage.memory, &stage.map))
-        stage = {};
-    std::vector<VkBufferCopy> staged;
+    std::vector<VkBufferCopy>& staged = s.actor_copies;
+    draws.clear(), counts.clear(), staged.clear();
     // (which of the frame before's draws each of this frame's is. A draw with its pose read at the draw pairs by place (its
     // origin plus its bones' mean translation: dlss_actor::place_of): all copies of its model at once, the nearest pairs
     // first, or by draw order where that is as good, never further apart than the reach: dlss_actor::pair_by_place. Else
@@ -814,106 +815,67 @@ int actor_motion(VkCommandBuffer cmd, const Camera& cam, const float* before, ui
                                : std::chrono::duration<double>(taken - s.poses_time).count();
     s.poses_time = taken;
     const float reach = speed * (float)std::clamp(between, 1.0 / 60.0, 1.0 / 30.0);
-    const auto read_at_draw = [&](const State::Skin& k) {
-        return k.pose != State::Skin::kNoPose && stage.map && (size_t)k.pose + 16 + (size_t)k.nbones * 48 <= s.pose_bytes.size();
-    };
-    struct Copies {
-        std::vector<dlss_actor::Placed> now, then;
-        std::vector<size_t> skin;    // (now's: its index in skins)
-        std::vector<uint64_t> key;   // (then's: its key)
-    };
-    std::unordered_map<uint64_t, Copies> models;
-    for (const auto& [key, p] : old)
-        if (p.placed) {
-            Copies& c = models[key >> 8];
-            c.then.push_back({{p.place[0], p.place[1], p.place[2]}, (int)(key & 0xff)});
-            c.key.push_back(key);
-        }
-    std::vector<float> places(skins.size() * 3, 0.0f);
-    for (size_t i = 0; i < skins.size(); i++) {
-        const State::Skin& k = skins[i];
-        if (k.k.depth != cam.depth || !read_at_draw(k)) continue;
-        float* place = &places[i * 3];
-        dlss_actor::place_of(s.pose_bytes.data() + k.pose, k.nbones, place);
-        Copies& c = models[k.key >> 8];
-        c.now.push_back({{place[0], place[1], place[2]}, (int)(k.key & 0xff)});
-        c.skin.push_back(i);
-    }
-    std::vector<uint64_t> pair_key(skins.size(), 0);
-    std::vector<char> paired(skins.size(), 0);
-    std::unordered_set<uint64_t> taken_by_place;   // (the frame before's draws paired by place: not a fallback's by n-th too)
-    for (const auto& [model, c] : models) {
-        if (c.now.empty() || c.then.empty()) continue;
-        const std::vector<int> pairs = dlss_actor::pair_by_place(c.now, c.then, reach);
-        for (size_t a = 0; a < pairs.size(); a++)
-            if (pairs[a] >= 0)
-                pair_key[c.skin[a]] = c.key[pairs[a]], paired[c.skin[a]] = 1, taken_by_place.insert(c.key[pairs[a]]);
-    }
-    uint32_t at = 0;
-    for (size_t i = 0; i < skins.size(); i++) {
-        const State::Skin& k = skins[i];
-        if (k.k.depth != cam.depth) continue;
-        const uint32_t bytes = 16 + k.nbones * 48;
-        if (at + bytes > kPoseBytes) break;
-        const bool placed = read_at_draw(k);
-        const float* place = &places[i * 3];
-        if (placed) {
-            std::memcpy((uint8_t*)stage.map + at, s.pose_bytes.data() + k.pose, bytes);
-            staged.push_back({at, at, bytes});
+    // (without the frame before's poses, or with those of another frame than the engine's last, there is nothing to pair with)
+    const uint64_t target = (uint64_t)(uintptr_t)cam.depth;
+    if (history && then_f.frame == last) s.pairs.find(mine_f, then_f, target, reach);
+    else s.pairs.partner.assign(mine_f.draws.size(), actor_poses::kNone);
+    for (size_t i = 0; i < mine_f.draws.size(); i++) {
+        actor_poses::Draw& d = mine_f.draws[i];
+        const SkinnedDraw& k = s.skins[i];
+        if (d.target != target) continue;
+        if (d.read) {
             s.poses_read++;
         } else {
-            // (this frame's pose, from where the game has it now: its bones, then its origin at the object's 0x40)
-            const BufferRef bones = gpu_buffer_bind(k.k.bones, (uint64_t)k.nbones * 48, false);
-            const BufferRef origin = gpu_buffer_bind(k.k.object + 0x40, 12, false);
+            const BufferRef bones = gpu_buffer_bind(k.bones, (uint64_t)d.nbones * 48, false);
+            const BufferRef origin = gpu_buffer_bind(k.object + 0x40, 12, false);
             if (!bones || !origin) {
                 s.actor_skipped++;
                 continue;
             }
-            const VkBufferCopy c0{origin.offset, at, 12}, c1{bones.offset, at + 16, (uint64_t)k.nbones * 48};
+            const VkBufferCopy c0{origin.offset, d.origin_at, 12}, c1{bones.offset, d.bones_at, (uint64_t)d.nbones * 48};
             vkCmdCopyBuffer(cmd, origin.buffer, here.buffer, 1, &c0);
             vkCmdCopyBuffer(cmd, bones.buffer, here.buffer, 1, &c1);
             s.poses_copied++;
         }
-        State::Pose& kept = s.poses[k.key];
-        kept = {at, k.nbones, now, placed, {place[0], place[1], place[2]}};
-        const uint32_t mine = at;
-        at += (bytes + 15) & ~15u;
-        // (the frame before's draw it pairs with: by place (above) when that frame's copies of its model were read at their
-        // draws too, else its n-th, as before, unless that one is already another draw's by place)
-        auto it = old.end();
-        const auto m = placed ? models.find(k.key >> 8) : models.end();
-        if (m == models.end() || m->second.then.empty()) {
-            if (!taken_by_place.count(k.key)) it = old.find(k.key);
-        } else if (paired[i]) {
-            it = old.find(pair_key[i]);
-        }
-        if (!history || it == old.end() || it->second.frame != last || it->second.nbones != k.nbones) {
+        d.kept = true;
+        // (the frame before's draw it pairs with: by place when that frame's copies of its model were read at their draws too, else its n-th,
+        // unless that one is already another draw's by place: actor_poses.h)
+        const int other = s.pairs.partner[i];
+        if (other == actor_poses::kNone || then_f.draws[other].nbones != d.nbones) {
             s.actor_skipped++;
             continue;
         }
         // (the vertices and indices where the game has them: its buffers as this recording binds them)
-        const uint64_t va = device_address(gpu_buffer_bind(k.k.vbuf, k.k.vsize, false));
-        const uint64_t ia = device_address(gpu_buffer_bind(k.k.ibuf, (uint64_t)k.k.count << k.k.itype, false));
-        if (!va || !ia || va % 4 || k.k.count <= 0 || k.k.itype < 0 || k.k.itype > 2) {
+        const uint64_t va = device_address(gpu_buffer_bind(k.vbuf, k.vsize, false));
+        const uint64_t ia = device_address(gpu_buffer_bind(k.ibuf, (uint64_t)k.count << k.itype, false));
+        if (!va || !ia || va % 4 || k.count <= 0 || k.itype < 0 || k.itype > 2) {
             s.actor_skipped++;
             continue;
         }
         ActorPush a{};
-        a.vertices = va, a.count = (uint32_t)std::min<uint64_t>(k.k.vsize / k.k.stride, UINT32_MAX);
-        dlss_actor::index_start(ia, k.k.itype, &a.indices, &a.first);
-        a.origins[0] = here.address + mine, a.origins[1] = there.address + it->second.at;
-        a.bones[0] = a.origins[0] + 16, a.bones[1] = a.origins[1] + 16;
-        a.nbones = k.nbones;
-        a.itype = (uint32_t)k.k.itype, a.base_vertex = k.k.base_vertex;
-        a.stride = k.k.stride / 4, a.pos = k.k.pos, a.sets = (uint32_t)k.k.sets;
-        for (int n = 0; n < 2; n++) a.joints[n] = k.k.joints[n], a.weights[n] = k.k.weights[n];
-        a.formats = k.k.formats;
+        a.vertices = va, a.count = (uint32_t)std::min<uint64_t>(k.vsize / k.stride, UINT32_MAX);
+        dlss_actor::index_start(ia, k.itype, &a.indices, &a.first);
+        a.origins[0] = here.address + d.origin_at, a.origins[1] = there.address + then_f.draws[other].origin_at;
+        a.bones[0] = here.address + d.bones_at, a.bones[1] = there.address + then_f.draws[other].bones_at;
+        a.nbones = d.nbones;
+        a.itype = (uint32_t)k.itype, a.base_vertex = k.base_vertex;
+        a.stride = k.stride / 4, a.pos = k.pos, a.sets = (uint32_t)k.sets;
+        for (int n = 0; n < 2; n++) a.joints[n] = k.joints[n], a.weights[n] = k.weights[n];
+        a.formats = k.formats;
         a.tolerance = tolerance;
         draws.push_back(a);
-        counts.push_back((uint32_t)k.k.count);
+        counts.push_back((uint32_t)k.count);
     }
+    // (all that was read, in one copy but for the places of poses that were not: those the GPU has copied above)
+    uint32_t from = 0;
+    const auto upto = [&](uint32_t to) {
+        if (to > from) staged.push_back({from, from, to - from});
+    };
+    for (const actor_poses::Draw& d : mine_f.draws)
+        if (!d.read) upto(d.origin_at), from = d.bones_at + d.nbones * 48;
+    upto(mine_f.used);
     if (!staged.empty()) {
-        flush_mapped(stage.memory, at);
+        flush_mapped(stage.memory, mine_f.used);
         vkCmdCopyBuffer(cmd, stage.buffer, here.buffer, (uint32_t)staged.size(), staged.data());
     }
     s.pose_at ^= 1;
@@ -1007,8 +969,8 @@ void drop_all() {
                 later([gone] { destroy_buffer(gone.buffer, gone.memory); });
                 u = {};
             }
-    s.poses.clear(), s.skins.clear(), s.model_bones.clear();
-    s.pose_bytes = {}, s.poses_time = {};
+    s.drop_skins(), s.actors[s.actors_at ^ 1].clear(), s.model_bones.clear();
+    s.poses_time = {};
     for (auto* views : {&s.depth_views, &s.color_views})   // (longshot: the scene's colour views too)
         if (!views->empty()) {
             auto old = std::move(*views);
@@ -1051,7 +1013,12 @@ void temporal_note_scene_draw(const Texture* color0, uint32_t width, uint32_t he
     // (only a size the gameplay upscale's output can come from: 1 to 3 times smaller. A smaller target with a camera (the
     // pause screen's model views, a reflection) is never the scene; one this size that is not either is left by the checks
     // below: the format, the camera's own size and perspective, the largest in the frame, and the upscale's input)
-    if (!color0 || !depth || !camera || camera_size < 0x230 || !temporal_scene_size(width, height)) return;
+    if (!color0 || !depth || !camera || camera_size < 0x230) return;
+    State& s = st();
+    const uint64_t now = texture_frame_no();
+    // (ps5, Grapnel Shot Next: this frame's camera is there from a scene as large, as it is for all its draws but the first: the same answer as under the lock)
+    if (temporal_scene_format(color0->format) && camera_taken(s.cam_taken, now, (uint64_t)width * height)) return;
+    if (!temporal_scene_size(width, height)) return;
     // (with the Upscaler Off too: its stretch takes the fixed shares' networks only with the frame's scene as their input)
     // (and with no engine, for frame generation's inputs: temporal_fg_inputs)
     // (and for the mods' World roots' depth test: temporal_world_depth; and their world layer: temporal_world_scene)
@@ -1066,9 +1033,7 @@ void temporal_note_scene_draw(const Texture* color0, uint32_t width, uint32_t he
         !world_depth_wanted() && !world_layer_any() && !fx_depth_wanted() && !sharpen_depth_wanted() &&
         !reshade::depth_requested.load(std::memory_order_relaxed))
         return;
-    State& s = st();
     std::lock_guard lk(s.mu);
-    const uint64_t now = texture_frame_no();
     if (!sharpen_only && s.cam.valid && s.cam.frame == now &&
         (uint64_t)width * height <= (uint64_t)s.cam.width * s.cam.height)
         return;   // (the largest one of the frame wins)
@@ -1100,6 +1065,8 @@ void temporal_note_scene_draw(const Texture* color0, uint32_t width, uint32_t he
     k.color = color0;
     k.valid = true;
     if (sharpen_only) return;
+    s.cam_depth.store(depth, std::memory_order_relaxed);
+    s.cam_taken.store(camera_word(now, (uint64_t)width * height), std::memory_order_release);
     if (world) s.world_cam = k;
     if (reshade::depth_requested.load(std::memory_order_relaxed))
         s.reshade_depth = {depth, width, height, k.depth_gen, now};
@@ -1429,67 +1396,70 @@ VkImageView temporal_reshade_depth(VkCommandBuffer cmd, uint32_t width, uint32_t
 }
 
 void temporal_note_skinned_draw(const SkinnedDraw& k) {
-    if ((!temporal_wanted() && !temporal_fg_inputs()) || !k.depth || !k.bones || k.bones_size < 48 || !k.object ||
-        k.object_size < 0x4c)
-        return;
+    if (!temporal_actors_on() || !k.depth || !k.bones || k.bones_size < 48 || !k.object || k.object_size < 0x4c) return;
     State& s = st();
+    const uint64_t now = texture_frame_no();
+    // (once this frame's camera says which depth is the scene's, a draw into another has nothing to give: half of them in a full place, the characters' colour.
+    // A larger one than the camera's may still become the scene's: the largest of the frame wins)
+    if (camera_taken(s.cam_taken, now, (uint64_t)k.depth->width * k.depth->height) && s.cam_depth.load(std::memory_order_relaxed) != k.depth) return;
     const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
-    // (the time this draw's actor motion costs, less the time it waited for the lock: another thread's work there is counted
-    // by that thread, and the wait would count it twice. Added under the lock)
-    int64_t waited = 0;
-    const auto take = [&] {
-        const std::chrono::steady_clock::time_point w = std::chrono::steady_clock::now();
-        s.mu.lock();
-        waited += (std::chrono::steady_clock::now() - w).count();
-    };
-    const auto spent = [&] { s.actor_ns += (std::chrono::steady_clock::now() - t0).count() - waited; };
+    std::lock_guard lk(s.mu);
+    struct Timed {   // (what this draw's actor motion costs)
+        State& s;
+        std::chrono::steady_clock::time_point t0;
+        ~Timed() { s.actor_spent((std::chrono::steady_clock::now() - t0).count()); }
+    } timed{s, t0};
+    s.actor_noted++;
     const uint64_t model = dlss_actor::key(k.vbuf, k.ibuf, k.count, k.base_vertex, k.program, 0);
-    uint32_t nbones = 0;
-    {
-        take();
-        std::lock_guard lk(s.mu, std::adopt_lock);
-        // (only the bones its vertices use are taken: a palette holds up to 280, a model uses a few dozen)
-        auto mb = s.model_bones.find(model);
-        if (mb == s.model_bones.end()) {
-            if (s.model_bones.size() > 4096) s.model_bones.clear();
-            mb = s.model_bones.emplace(model, bones_used(k)).first;
-        }
-        nbones = (uint32_t)std::min<uint64_t>(mb->second, std::min<uint64_t>(k.bones_size / 48, 280));
-        if (!nbones) return spent();
+    // (only the bones its vertices use count: a palette holds up to 280, a part of a character uses the first so many)
+    auto mb = s.model_bones.find(model);
+    if (mb == s.model_bones.end()) {
+        if (s.model_bones.size() > 4096) s.model_bones.clear();
+        mb = s.model_bones.emplace(model, bones_used(k)).first;
     }
+    const uint32_t whole = (uint32_t)std::min<uint64_t>(k.bones_size / 48, actor_poses::kBones), nbones = std::min(mb->second, whole);
+    if (!nbones) return;
+    if (!s.skins.empty() && now - s.skins_frame > 1) s.drop_skins();   // (no upscale for a while: what was kept is stale)
+    if (s.skins.empty()) s.skins_frame = now;
+    actor_poses::Frame& f = s.actors[s.actors_at];
     // (its pose as this draw sees it: the origin and bones at the stream's place (ub_read: the submission's memory with the
     // uniform updates before here over it). Copied from the game's memory at the upscale instead, a draw's pose could be another
     // frame's or another draw's (the place pair_by_place needs, too). RX_VK_DLSS_ACTOR_LIVE=1: as before, for an A/B.
-    // Read without the lock, into this thread's own buffer (its room kept from draw to draw); the lock is taken only to add it
-    // to the frame's poses. ub_read is this recording thread's view of the stream, as the draw's own reads of its uniforms.
     // A limit: this reads what the CPU wrote, the submission's memory and the stream's inline uniform updates, so it holds for
     // bone palettes and object blocks the game writes on the CPU. Nothing here checks that no palette is written on the GPU
     // (a buffer copy or a compute pass earlier in the stream): one that is would read stale and still count as read at the
     // draw, where the copy at the upscale, from the GPU's buffer, has it right. RX_VK_DLSS_ACTOR_LIVE=1 takes that copy for
     // every draw)
-    static const bool live = env_switch("RX_VK_DLSS_ACTOR_LIVE") == 1;
-    thread_local std::vector<uint8_t> pose;
-    bool read = false;
-    if (!live) {
-        pose.resize(16 + (size_t)nbones * 48);
-        read = ub_read(k.object + 0x40, pose.data(), 12) && ub_read(k.bones, pose.data() + 16, (uint64_t)nbones * 48);
+    // (they go into the stage that this frame's upscale copies them from: one of six, last used six upscales ago)
+    State::Upload& stage = s.pose_stages[s.pose_stage_at];
+    if (!actors_live() && !stage.buffer &&
+        !create_buffer_cached(kPoseBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, stage.buffer, stage.memory, &stage.map))
+        stage = {};
+    float origin[4]{};
+    const actor_poses::Palette* p = nullptr;
+    if (!actors_live() && stage.map && ub_read(k.object + 0x40, origin, 12)) {
+        // (a character's parts share its palette: read for the first of them, and again when it is another one there)
+        const uint64_t stamp = ub_stamp(k.bones, (uint64_t)whole * 48);
+        p = f.palette(k.bones, nbones, stamp);
+        const uint32_t take = stamp ? whole : nbones;   // (one that is for this draw alone: its own bones)
+        if (!p && ub_read(k.bones, s.palette, (uint64_t)take * 48)) {
+            const uint32_t at = f.give(take * 48, kPoseBytes);
+            if (at != actor_poses::kFull) {
+                std::memcpy((uint8_t*)stage.map + at, s.palette, (size_t)take * 48);
+                p = f.add_palette(k.bones, take, at, s.palette, stamp);
+                s.actor_palettes++;
+            }
+        }
     }
-    take();
-    std::lock_guard lk(s.mu, std::adopt_lock);
-    if (s.skins.size() >= 512) s.skins.clear();   // (no upscale for a while: what was kept is stale)
-    if (s.skins.empty()) s.pose_bytes.clear();    // (a frame's first: the poses read before are gone with their skins)
-    State::Skin d;
-    d.k = k;
-    d.nbones = nbones;
-    if (read) {
-        d.pose = (uint32_t)s.pose_bytes.size();
-        s.pose_bytes.insert(s.pose_bytes.end(), pose.begin(), pose.end());
-    }
-    int nth = 0;   // (the same model drawn twice in a frame: the n-th draw of it is the n-th the frame before)
-    for (const auto& o : s.skins) nth += dlss_actor::same_model(o.key, model);
-    d.key = dlss_actor::key(k.vbuf, k.ibuf, k.count, k.base_vertex, k.program, nth);
-    s.skins.push_back(std::move(d));
-    spent();
+    const uint32_t at = f.give(p ? 16 : 16 + nbones * 48, kPoseBytes);
+    actor_poses::Draw* const d = at != actor_poses::kFull ? f.add(model, nbones) : nullptr;
+    if (!d) return (void)s.actor_skipped++;   // (too many: the camera's motion for it)
+    s.skins.push_back(k);
+    d->target = (uint64_t)(uintptr_t)k.depth, d->origin_at = at, d->bones_at = p ? p->at : at + 16;
+    if (!p) return;
+    std::memcpy((uint8_t*)stage.map + at, origin, sizeof origin);
+    f.place(*p, origin, nbones, d->place);
+    d->read = true;
 }
 
 namespace {
@@ -1558,7 +1528,7 @@ bool stretch(VkCommandBuffer cmd, uint64_t key, bool known, Texture* in, VkImage
     } else {
         note_output(out, out_level);
     }
-    s.cam.valid = false;   // (each frame's own camera)
+    s.cam_over();
     bool mako = temporal_row() == ur::MAKO;
     const char* const name = mako ? "MAKO" : "Off";
     if (!stretch_record(cmd, in_view, out, out_view, ow, oh, &mako)) {
@@ -1595,10 +1565,10 @@ void fg_inputs(VkCommandBuffer cmd, bool known, Texture* in, VkImageView in_view
     if (!known && (out->width >> out_level) <= in->width) return;
     note_output(out, out_level);   // (the scene sizes the camera and the skinned draws are taken at follow from it)
     const Camera cam = s.cam;
-    if (!temporal_spatial()) s.cam.valid = false;   // (each frame's own camera; with Off, the stretch after this takes it)
+    if (!temporal_spatial()) s.cam_over();   // (each frame's own camera; with Off, the stretch after this takes it)
     struct SkinsDone {   // (the skinned draws, each frame's own: actor_motion takes them, or they go here)
         State& s;
-        ~SkinsDone() { s.skins.clear(); }
+        ~SkinsDone() { s.drop_skins(); }
     } skins_done{s};
     const uint64_t now = texture_frame_no();
     if (!cam.valid || now - cam.frame > 1 || in->width != cam.width || in->height != cam.height) return;
@@ -1669,6 +1639,13 @@ void fg_inputs(VkCommandBuffer cmd, bool known, Texture* in, VkImageView in_view
     full_barrier(cmd);
     const int actors = actor_motion(cmd, cam, previous, rw, rh, dview, motion, fg_last);
     if (actors) full_barrier(cmd);
+    if (++s.fg_frames == 600) {   // (what it costs the thread that draws: actor_poses.h)
+        const double n = (double)s.fg_frames;
+        logf("vk: frame generation: the characters' own motion (600 frames): %.1f draws of theirs into the scene a frame, %.1f poses read for them, %.1f drawn "
+             "into the motion; %.3f ms a frame on the thread that draws", (double)(s.actor_noted - s.fg_noted) / n,
+             (double)(s.actor_palettes - s.fg_palettes) / n, (double)(s.actor_draws - s.fg_drawn) / n, (double)s.fg_ns / 1e6 / n);
+        s.fg_frames = 0, s.fg_noted = s.actor_noted, s.fg_palettes = s.actor_palettes, s.fg_drawn = s.actor_draws, s.fg_ns = 0;
+    }
     const bool taken = motion && fsr3_inputs::take_motion(cmd, s.motion.image, rw, rh);
     if (!s.fg_told && taken) {
         s.fg_told = true;
@@ -2077,6 +2054,14 @@ bool draw_engine(VkCommandBuffer cmd, State& s, int mode, const Camera& cam, uin
 }  // namespace
 
 bool temporal_fg_inputs() { return temporal_mode() == ur::GAME && fsr3fi::frames_wanted() != 0; }
+bool temporal_actors_on() {
+    static std::atomic<uint64_t> told{0};   // (the frame plus one, and in the lowest bit its answer)
+    const uint64_t now = (texture_frame_no() + 1) << 1, v = told.load(std::memory_order_relaxed);
+    if ((v & ~1ull) == now) return v & 1;
+    const bool on = temporal_wanted() || temporal_fg_inputs();
+    told.store(now | (uint64_t)on, std::memory_order_relaxed);
+    return on;
+}
 
 void temporal_world_depth(VkCommandBuffer cmd, bool known, const Texture* in, const Texture* out, uint32_t out_level) {
     if (!world_depth_wanted() || !in || !out) return;
@@ -2179,10 +2164,10 @@ bool temporal_upscale(VkCommandBuffer cmd, uint64_t key, bool known, Texture* in
     free_dead(false);
     if (known && in && out && temporal_colour_pair(in->format, out->format)) note_output(out, out_level);
     const Camera cam = s.cam;
-    s.cam.valid = false;   // (each frame's own camera)
+    s.cam_over();
     struct SkinsDone {     // (the skinned draws, each frame's own too: actor_motion takes them, or they go here)
         State& s;
-        ~SkinsDone() { s.skins.clear(); }
+        ~SkinsDone() { s.drop_skins(); }
     } skins_done{s};
     // (longshot) DLAA before the bloom (temporal_pre_bloom): this frame's passes teach the next where it runs (pre_bloom.h).
     // Where it ran in this frame, the network's input is its picture through the game's bloom, tone map and the passes after
@@ -2206,9 +2191,10 @@ bool temporal_upscale(VkCommandBuffer cmd, uint64_t key, bool known, Texture* in
 bool temporal_pre_bloom(VkCommandBuffer cmd, uint64_t key, const std::vector<const Texture*>& sampled, Texture* const* colors,
                         int n) {
     State& s = st();
-    const uint64_t now = texture_frame_no();
     const Texture* scene = s.pre_scene.load(std::memory_order_relaxed);
-    if (!scene || s.pre_scene_frame.load(std::memory_order_relaxed) != now) return false;
+    if (!scene) return false;   // (asked at each draw, and hardly ever wanted)
+    const uint64_t now = texture_frame_no();
+    if (s.pre_scene_frame.load(std::memory_order_relaxed) != now) return false;
     bool writes = false;
     for (int i = 0; i < n && !writes; i++) writes = colors[i] == scene;
     if (!writes && std::find(sampled.begin(), sampled.end(), scene) == sampled.end()) return false;
@@ -2231,7 +2217,7 @@ bool temporal_pre_bloom(VkCommandBuffer cmd, uint64_t key, const std::vector<con
     // (from here commands of its own are recorded, whether DLAA then draws or not: true, and the draw binds all of its
     // own again, vk_draw.cpp. Not this frame: the skinned draws stay for the engine at the network)
     if (!draw_engine(cmd, s, mode, cam, key, true, scene, view, scene, view, 0)) return s.pre.ran = false, true;
-    s.skins.clear();     // (actor_motion took them: the frame's own)
+    s.drop_skins();      // (actor_motion took them: the frame's own)
     full_barrier(cmd);   // (the draw then reads the scene as DLAA wrote it)
     return true;
 }
