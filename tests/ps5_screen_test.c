@@ -26,9 +26,10 @@ typedef struct Case {
     int parts;           /* frame generation: the pictures a frame of the game's is shown as (0, 1: none made) */
     int from_frame, to_frame;   /* (that from this frame on and until that one; 0, 0: all the time) */
     int stalls;                 /* (and its pictures 100 ms late once in so many frames, until the 2,000 pictures before the last) */
+    int untold;                 /* (and nobody says how far behind their times they are given) */
 } Case;
 
-typedef struct Out { int stood[8], pictures; double fps, wait_ms, last_wait_ms; struct screen_counts n; double period, games; int least; } Out;
+typedef struct Out { int stood[8], pictures; double fps, wait_ms, last_wait_ms, last_behind_ms; struct screen_counts n; double period, games; int least; } Out;
 
 typedef struct Given { int64_t argument, at; } Given;
 
@@ -48,26 +49,29 @@ static Out run(const Case *c, int frames) {
     int64_t made = 0;
     int least = 1, part = 0, parts = 1;
     int64_t games = 0, games_first = 0, games_last = 0;
-    double due = 0, apart = 0, slot = 0;
+    double due = 0, apart = 0, slot = 0, own = 0;   /* (own: a picture's time on the game's timeline, whatever the one before it does) */
+    double behind = 0; int behinds = 0;
     static int64_t game_of[1 << 16];
     double wait = 0, late_wait = 0; int waited = 0, late_waited = 0;
     /* (a picture that frame generation shows after the first of its frame: each in its place between two of the game's, a refresh after the one
        before it at the least, its thread awake a moment later: vk_framegen.cpp fixed_dues, fifo_slot) */
 #define MADE() do { \
-        due += apart; if (due < slot + c->taken) due = slot + c->taken; if (due < last_ready) due = last_ready; \
+        own += apart; due = own; if (due < slot + c->taken) due = slot + c->taken; if (due < last_ready) due = last_ready; \
         slot = due, ready = due + 300e3 * rnd(), last_ready = ready, ready_at[++made & 65535] = ready, game_of[made & 65535] = games; \
+        if (part == parts - 1 && c->even && !c->untold) screen_behind(&s, (int64_t)(slot - own), (int64_t)slot); \
+        if (made > frames - 2000) behind += slot - own, behinds++; \
     } while (0)
 #define FRAME() do { \
         if (++part < parts) { MADE(); break; } \
         part = 0, games++; \
         parts = c->parts > 1 && (!c->to_frame || (games >= c->from_frame && games < c->to_frame)) ? c->parts : 1; \
         if (c->even) screen_made(&s, parts > 1 ? parts : 0, (int64_t)game); \
-        int64_t p = c->even ? screen_period(&s, c->cap, &least) : c->cap; \
+        int64_t p = c->even ? screen_period(&s, c->cap, &least, (int64_t)game) : c->cap; \
         if (c->even) screen_least(&s, least), p += screen_later(&s); \
         o.period = (double)p, o.least = c->even ? s.least : least; \
         if (parts > 1) { \
-            apart = (double)p / parts, due = game + (c->work + 3 * c->wide) * 1e6 - apart; \
-            if (c->stalls && games % c->stalls == 0 && made < frames - 3000) last_ready = due + 100e6; \
+            apart = (double)p / parts, own = game + (c->work + 3 * c->wide) * 1e6 - apart; \
+            if (c->stalls && games % c->stalls == 0 && made < frames - 3000) last_ready = own + 100e6; \
             MADE(); \
             /* (the game goes on meanwhile, two frames ahead at the most; the pictures come a refresh apart until they are where they were) */ \
             game = game + p > ready - 2 * p ? game + p : ready - 2 * p; \
@@ -129,6 +133,7 @@ static Out run(const Case *c, int frames) {
     }
     o.fps = waited / ((last - first) / 1e9), o.wait_ms = wait / waited / 1e6, o.n = s.n;
     o.games = (games_last - games_first) / ((last - first) / 1e9), o.last_wait_ms = late_waited ? late_wait / late_waited / 1e6 : 0;
+    o.last_behind_ms = behinds ? behind / behinds / 1e6 : 0;
     return o;
 }
 
@@ -142,7 +147,7 @@ static int bad;
 
 int main(void) {
     const double R = 1e9 / 119.88012;
-    const Case base = {"", R, 8341667, 16666667, 12, 1.2, 0, 0, 0.3, 0.05, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    const Case base = {"", R, 8341667, 16666667, 12, 1.2, 0, 0, 0.3, 0.05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     const struct { const char *name; double ppm, work, wide, busy, hitch, close, word, sleepy; } kinds[] = {
         {"60 on 119.88 Hz, quiet", 0, 12, 0.5, 0, 0, 0.3, 0.05, 0},
         {"60 on 119.88 Hz", 0, 12, 1.2, 0, 0, 0.3, 0.05, 0},
@@ -255,6 +260,14 @@ int main(void) {
         const Out is = run(&c, 60000);
         say(&c, &is);
         WANT(is.last_wait_ms < made[i].refresh / 1e6 + 4, "%.2f ms from ready to shown at the end, %.2f on the whole\n", is.last_wait_ms, is.wait_ms);
+        /* and the renderer does not give them long after their times either: it did at 60 and twice, where the display takes no more than it is given
+           (the same evening on the PS5: the game's own picture 59 ms after the game was done with it) */
+        c.untold = 1;
+        const Out was = run(&c, 60000);
+        printf("    given %.2f ms after their times at the end, %.2f if nobody says so\n", is.last_behind_ms, was.last_behind_ms);
+        WANT(is.last_behind_ms < 2.5, "%.2f ms behind their times at the end\n", is.last_behind_ms);
+        if (made[i].cap * 1.02 > made[i].parts * made[i].refresh && made[i].cap * 0.98 < made[i].parts * made[i].refresh)
+            WANT(was.last_behind_ms > 8, "no row stands without it: this shows nothing\n");
         WANT(is.fps > made[i].fps * 0.98, "%.2f pictures a second\n", is.fps);
         if (made[i].stands) WANT(share(&is, made[i].stands, made[i].stands) > 97, "%.2f %% stood for %d\n", share(&is, made[i].stands, made[i].stands), made[i].stands);
     }

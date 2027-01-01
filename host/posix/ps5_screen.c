@@ -43,6 +43,7 @@ int wsi_videoout_set_flip_rate(int rate) __attribute__((weak));   /* the driver'
 int hos_ps5_screen_holds(void);
 int64_t hos_ps5_screen_period(int64_t period);
 void hos_ps5_screen_made(int pictures);
+void hos_ps5_screen_behind(int64_t late);
 
 enum { STATUS_WORDS = 16, STATUS_SHOWN = 3, HIGH_FRAME_RATE = 15, LOOKS = 5 };
 #ifndef SCREEN_TURN_NS   /* (the test's are shorter) */
@@ -116,7 +117,11 @@ static void sum_up(char *line, size_t room, double seconds) {
              n->spares ? (double)n->spare_ns / n->spares / 1e6 : 0, n->spares ? (double)n->least_spare / 1e6 : 0, (double)n->later_ns / 1e6,
              (double)s.close / 1e6, s.lag);
     const size_t n_said = strlen(line);
-    if (screen_pictures(&s) > 1 && n_said < room) snprintf(line + n_said, room - n_said, "; frame generation: up to %d pictures a frame", screen_pictures(&s));
+    if (screen_pictures(&s) > 1 && n_said < room) {
+        const int64_t row = s.row[0] < s.row[1] ? s.row[0] : s.row[1];
+        const size_t n = n_said + snprintf(line + n_said, room - n_said, "; frame generation: up to %d pictures a frame", screen_pictures(&s));
+        if (row != INT64_MAX && hos_now_ns() - s.row_at < SCREEN_MADE_NS && n < room) snprintf(line + n, room - n, ", given %.1f ms after their time", (double)row / 1e6);
+    }
     memset(&s.n, 0, sizeof s.n);
     s.n.least_spare = INT64_MAX;
     refused = 0;
@@ -243,6 +248,15 @@ void hos_ps5_screen_made(int pictures) {
     pthread_mutex_unlock(&lock);
 }
 
+/* and its display thread gave such a frame's last picture to the display so long after its time (display_main; a fixed multiplier's alone: Auto's skip) */
+void hos_ps5_screen_behind(int64_t late) {
+    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 1) return;
+    const int64_t now = hos_now_ns();
+    pthread_mutex_lock(&lock);
+    screen_behind(&s, late, now);
+    pthread_mutex_unlock(&lock);
+}
+
 /* the game's next frame (host/nn_vi.c, once a frame on its main thread): how long it is on this display, for one of `period` ns. A cap that
    is a whole number of refreshes becomes that, by the display's own clock, and a little longer while the pictures wait for nothing */
 int64_t hos_ps5_screen_period(int64_t period) {
@@ -251,7 +265,7 @@ int64_t hos_ps5_screen_period(int64_t period) {
     const int64_t now = hos_now_ns();
     pthread_mutex_lock(&lock);
     screen_made(&s, 0, now);
-    if (way) period = screen_period(&s, period, &least);
+    if (way) period = screen_period(&s, period, &least, now);
     screen_least(&s, least);
     if (way == 2 && wsi_videoout_set_flip_rate) rate = s.least > 3 ? 2 : s.least - 1;
     s.hold = way == 1, s.apart = 1 + rate;

@@ -77,6 +77,7 @@
 
 #ifdef __PROSPERO__
 extern "C" void hos_ps5_screen_made(int pictures);   // (host/posix/ps5_screen.c)
+extern "C" void hos_ps5_screen_behind(int64_t late);
 #endif
 
 namespace mkwvk {
@@ -1135,6 +1136,10 @@ void display_main() {
             while (now_ns() < due) SwitchToThread();
             const int64_t t = now_ns();
             if (t > slot + 1000000) slot = t;   // (presented late, the next set taken meanwhile: the next a refresh after it)
+#ifdef __PROSPERO__
+            // (the PS5's own timer, host/posix/screen_even.h: a row of pictures that stands before the display goes by the game's next frames)
+            if (s.line && s.refresh && k + 1 == s.shown) hos_ps5_screen_behind(t - j.set->due[f]);
+#endif
             if (s.ahead) {
                 if (!present_commit(s.pending[k])) {   // (not shown: the line goes on, and the overlay and the counts leave it out)
                     next_show = t + s.step;

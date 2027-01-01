@@ -36,6 +36,8 @@ def build_has_it():
     framegen = (ROOT / "gpu/vk/vk_framegen.cpp").read_text(encoding="utf-8")
     queue = framegen[framegen.index("void framegen_queue(uint64_t value) {"):]
     assert queue.index("hos_ps5_screen_made(") < queue.index("fg.jobs.push_back("), "frame generation's pictures would each be held for the whole frame"
+    shown = framegen[framegen.index("for (int k = 0; k < s.shown; k++) {"):framegen.index("if (held == 2) taken[0] = taken[1];")]
+    assert "if (s.line && s.refresh && k + 1 == s.shown) hos_ps5_screen_behind(t - j.set->due[f]);" in shown, "a row of made pictures before the display would stay"
 
 
 def build(tmp, name, source, flags):

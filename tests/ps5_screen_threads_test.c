@@ -119,6 +119,7 @@ static void play(double seconds, int64_t cap, double wide_ms) {
             made++;
             if (__wrap_sceVideoOutSubmitFlip(7, (int)(made % 4), 1, made)) abort();
         }
+        if (pictures > 1) hos_ps5_screen_behind(hos_now_ns() - (frame_at + 6000000 + (pictures - 1) * p / pictures));
         frame_at += p;
         for (;;) {   /* (four images: a frame waits until the display has one to give back) */
             pthread_mutex_lock(&tv);
