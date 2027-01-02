@@ -16,8 +16,8 @@ Your own PC makes it, from your own copy of the game. No emulator, and no game f
   36 GB of free storage. It was made on a standard PS5; nobody has tried a PS5 Pro yet.
   - **On system 14.00 or later** (on the PS5: *Settings*, *System*, *System Software*, *Console Information*) you need newer tools:
     ShadowMountPlus **1.7beta13a** or later, a kstuff made for your version (kstuff-lite 1.11 and kstuff-ng 1.05 stop at 13.60), and an FTP
-    server you start on the PS5 yourself, on port 2121: the one in this program does not start there. 0.4.0 also gives the title's programs
-    the permission to run when sending, though this is not proven on a 14.x PS5 yet.
+    server you start on the PS5 yourself, on port 2121: the one in this program does not start there. Since 0.4.0 the send also gives the
+    title's programs the permission to run, though this is not proven on a 14.x PS5 yet.
 - **Your own copy of the game**, *The Legend of Zelda: Ocarina of Time, Nintendo Switch 2 Edition*, with its update v131072, as one `.nup`
   file. This page does not say how to get one.
 - **A PC with Windows 10 or 11**, from about 2015 or later, with 8 GB of memory (16 is better) and 20 GB of free disk space. Nothing gets
@@ -28,7 +28,7 @@ Plan about an hour, most of it waiting: half for the build, half for the copy to
 ## Set it up
 
 **1. Download** `GrapnelNext-…-windows-x64.zip` from the
-[newest release](https://github.com/hypnotiqphil/PS5_GrapnelShot/releases/latest).
+[newest release](https://github.com/hypnotiqphil/PS5_GrapnelShotNext/releases/latest).
 
 **2. Unzip it.** Right-click the file, *Extract All…*, and type a short folder: `C:\GrapnelNext`. This takes a few minutes.
 
@@ -54,18 +54,32 @@ a name and saves of their own. Under *Settings* you can choose the Switch 2's bu
 
 ## How it runs
 
-Measured on a standard PS5 at the end of December 2026:
+Measured on a standard PS5 from 28 December 2026 to 1 January 2027, in busy spots and not at the entrances:
 
-- **100 % render resolution** (1440p) with **MAKO**: about 60 frames a second in Castle Town and Kakariko, 58 to 60 in Hyrule Field and
-  Gerudo Fortress, 51 in Zora's Fountain (ice and water).
-- **100 %** with the game's own upscaler: about 55 in Castle Town and Kakariko, 50 to 56 in Hyrule Field and Gerudo Fortress, 42 in Zora's Fountain.
+- **100 % render resolution** (1440p) with **MAKO**: 60 frames a second in Kokiri Forest, 55 to 60 in Kakariko Village, 53 to 59 in Castle
+  Town (by how many people are out), 58 to 60 in Hyrule Field and Gerudo Fortress, 51 in Zora's Fountain (ice and water).
+- **100 %** with the game's own upscaler: about 53 in Castle Town, 50 to 58 in Kakariko Village, 50 to 56 in Hyrule Field and Gerudo
+  Fortress, 42 in Zora's Fountain.
 - **Even pacing at 60** on 120 Hz TVs (on by default), and a **120** option in the start menu for quiet areas.
+
+**Frame generation** puts made pictures between the game's own, for a TV that takes 120 Hz. It is off until you turn it on: pause the game,
+*System*, *Longshot Options*, *Graphics*. Take 0.4.1 or later for it: before, it could halve the game's own speed. With 100 % and MAKO:
+
+| Setting | Kokiri Forest | Kakariko Village | Castle Town |
+|---|---|---|---|
+| *Fixed*, 2x | 60 frames, 120 pictures | 59 frames, 117 pictures | 56 frames, 112 pictures |
+| *Auto* | 60 frames, 120 pictures | 60 frames, 114 pictures | 56 frames, 106 pictures |
+| *Game frame rate cap* 40, *Fixed*, 3x | 40 frames, 120 pictures | 40 frames, 120 pictures | 40 frames, 119 pictures |
+
+(The game's own frames a second, and the pictures a second on the TV.) The last row is the most even one in busy places. Frame generation
+adds a little delay to what you press, and fast motion can show artifacts.
 
 **Too slow for you?** Pause the game, *System*, *Longshot Options*, *Upscaler*: **MAKO** is the fastest. The render resolution is in the first
 menu too, under *Settings* (it starts at 75 %).
 
 Kokiri Forest, the Deku Tree, Hyrule Field, Castle Town, Hyrule Castle, Kakariko Village, Goron City, Zora's Domain, Zora's Fountain, and
-Gerudo Valley/Fortress have been played, for up to 40 minutes at a time. Later parts of the game and sessions over two hours have not been tried yet.
+Gerudo Valley/Fortress have been played, for up to 100 minutes at a time. Later parts of the game and sessions over two hours have not been
+tried yet.
 
 ## If something goes wrong
 
@@ -82,7 +96,7 @@ Gerudo Valley/Fortress have been played, for up to 40 minutes at a time. Later p
 | "Please wait..." and back to the home screen | That is the PS5's own loading screen: most likely the jailbreak did not let the game start. Start kstuff again, then ShadowMountPlus, and try another homebrew title. On system 14.00 or later you need newer versions of both: see [What you need](#what-you-need). |
 | The game itself has a problem | In the program's last step press **Get the PS5's logs**: one zip file, without your saves. |
 
-For help, open an [issue](https://github.com/hypnotiqphil/PS5_GrapnelShot/issues) and add the report or the logs. Please do not ask Longshot
+For help, open an [issue](https://github.com/hypnotiqphil/PS5_GrapnelShotNext/issues) and add the report or the logs. Please do not ask Longshot
 or Nintendo about the PS5 version: it is not theirs.
 
 **Never share what the program makes.** Everything in the build folder comes from your game.
@@ -102,7 +116,7 @@ or Nintendo about the PS5 version: it is not theirs.
 
 How the download is made: [scripts/grapnel-next/make](../scripts/grapnel-next/make/README.md). The game's menus and options are described in
 [Longshot's own README](../README.md). The source of the older Grapnel Shot is under the tag
-[v0.2.7](https://github.com/hypnotiqphil/PS5_GrapnelShot/tree/v0.2.7).
+[v0.2.7](https://github.com/hypnotiqphil/PS5_GrapnelShotNext/tree/v0.2.7).
 
 Grapnel Shot Next is free software, GPL-3.0-or-later ([LICENSE](../LICENSE)). It is
 [Longshot](https://git.magicbean.dev/MagicBeanDev/Longshot) 4.1 with the PS5 port of [Grapnel](https://github.com/morpheus302/PS5_Grapnel) by

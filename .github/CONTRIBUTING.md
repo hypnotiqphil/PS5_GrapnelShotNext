@@ -1,7 +1,7 @@
 # Problems and changes
 
 **Something does not work?** The setup page has [a table of what can go wrong](README.md#if-something-goes-wrong). If it is not in there, open
-an [issue](https://github.com/hypnotiqphil/PS5_GrapnelShot/issues) and say:
+an [issue](https://github.com/hypnotiqphil/PS5_GrapnelShotNext/issues) and say:
 
 - which PS5 and which firmware, and which version of Grapnel Shot Next;
 - what you did, and what happened instead of what you expected;
